@@ -10217,7 +10217,7 @@ var require_dist2 = __commonJS({
     };
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.Agent = void 0;
-    var net2 = __importStar2(require("net"));
+    var net3 = __importStar2(require("net"));
     var http = __importStar2(require("http"));
     var https_1 = require("https");
     __exportStar2(require_helpers(), exports2);
@@ -10257,7 +10257,7 @@ var require_dist2 = __commonJS({
         if (!this.sockets[name]) {
           this.sockets[name] = [];
         }
-        const fakeSocket = new net2.Socket({ writable: false });
+        const fakeSocket = new net3.Socket({ writable: false });
         this.sockets[name].push(fakeSocket);
         this.totalSocketCount++;
         return fakeSocket;
@@ -10469,7 +10469,7 @@ var require_dist3 = __commonJS({
     };
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.HttpsProxyAgent = void 0;
-    var net2 = __importStar2(require("net"));
+    var net3 = __importStar2(require("net"));
     var tls = __importStar2(require("tls"));
     var assert_1 = __importDefault2(require("assert"));
     var debug_1 = __importDefault2(require_src());
@@ -10478,7 +10478,7 @@ var require_dist3 = __commonJS({
     var parse_proxy_response_1 = require_parse_proxy_response();
     var debug2 = (0, debug_1.default)("https-proxy-agent");
     var setServernameFromNonIpHost = (options) => {
-      if (options.servername === void 0 && options.host && !net2.isIP(options.host)) {
+      if (options.servername === void 0 && options.host && !net3.isIP(options.host)) {
         return {
           ...options,
           servername: options.host
@@ -10518,10 +10518,10 @@ var require_dist3 = __commonJS({
           socket = tls.connect(setServernameFromNonIpHost(this.connectOpts));
         } else {
           debug2("Creating `net.Socket`: %o", this.connectOpts);
-          socket = net2.connect(this.connectOpts);
+          socket = net3.connect(this.connectOpts);
         }
         const headers = typeof this.proxyHeaders === "function" ? this.proxyHeaders() : { ...this.proxyHeaders };
-        const host = net2.isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
+        const host = net3.isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
         let payload = `CONNECT ${host}:${opts.port} HTTP/1.1\r
 `;
         if (proxy.username || proxy.password) {
@@ -10554,7 +10554,7 @@ var require_dist3 = __commonJS({
           return socket;
         }
         socket.destroy();
-        const fakeSocket = new net2.Socket({ writable: false });
+        const fakeSocket = new net3.Socket({ writable: false });
         fakeSocket.readable = true;
         req.once("socket", (s) => {
           debug2("Replaying proxy buffer for failed request");
@@ -673827,7 +673827,7 @@ var require_fetch2 = __commonJS({
     var { PassThrough } = require("stream");
     var Cookies = require_cookies();
     var packageData = require_package4();
-    var net2 = require("net");
+    var net3 = require("net");
     var errors = require_errors2();
     var MAX_REDIRECTS = 5;
     module2.exports = function(url, options) {
@@ -673927,7 +673927,7 @@ var require_fetch2 = __commonJS({
       if (options.tls) {
         Object.assign(reqOptions, options.tls);
       }
-      if (parsed.protocol === "https:" && parsed.hostname && parsed.hostname !== reqOptions.host && !net2.isIP(parsed.hostname) && !reqOptions.servername) {
+      if (parsed.protocol === "https:" && parsed.hostname && parsed.hostname !== reqOptions.host && !net3.isIP(parsed.hostname) && !reqOptions.servername) {
         reqOptions.servername = parsed.hostname;
       }
       try {
@@ -674063,7 +674063,7 @@ var require_shared = __commonJS({
     var nmfetch = require_fetch2();
     var errors = require_errors2();
     var dns = require("dns");
-    var net2 = require("net");
+    var net3 = require("net");
     var os = require("os");
     var DNS_TTL = 5 * 60 * 1e3;
     var CACHE_CLEANUP_INTERVAL = 30 * 1e3;
@@ -674131,7 +674131,7 @@ var require_shared = __commonJS({
       if (!options.host && options.servername) {
         options.host = options.servername;
       }
-      if (!options.host || net2.isIP(options.host)) {
+      if (!options.host || net3.isIP(options.host)) {
         const value = {
           addresses: [options.host],
           servername: options.servername || false
@@ -680044,7 +680044,7 @@ var require_dkim = __commonJS({
 var require_http_proxy_client = __commonJS({
   "node_modules/nodemailer/lib/smtp-connection/http-proxy-client.js"(exports2, module2) {
     "use strict";
-    var net2 = require("net");
+    var net3 = require("net");
     var tls = require("tls");
     var urllib = require("url");
     var errors = require_errors2();
@@ -680059,7 +680059,7 @@ var require_http_proxy_client = __commonJS({
         options.rejectUnauthorized = false;
         connect = tls.connect.bind(tls);
       } else {
-        connect = net2.connect.bind(net2);
+        connect = net3.connect.bind(net3);
       }
       let socket;
       let finished = false;
@@ -680417,7 +680417,7 @@ var require_mailer = __commonJS({
     var urllib = require("url");
     var packageData = require_package4();
     var MailMessage = require_mail_message();
-    var net2 = require("net");
+    var net3 = require("net");
     var dns = require("dns");
     var crypto12 = require("crypto");
     var Mail = class extends EventEmitter {
@@ -680730,7 +680730,7 @@ var require_mailer = __commonJS({
                   });
                 });
               };
-              if (net2.isIP(proxy.hostname)) {
+              if (net3.isIP(proxy.hostname)) {
                 return connect(proxy.hostname);
               }
               return dns.resolve(proxy.hostname, (err2, address) => {
@@ -680886,7 +680886,7 @@ var require_smtp_connection = __commonJS({
     "use strict";
     var packageInfo = require_package4();
     var { EventEmitter } = require("events");
-    var net2 = require("net");
+    var net3 = require("net");
     var tls = require("tls");
     var os = require("os");
     var crypto12 = require("crypto");
@@ -680916,7 +680916,7 @@ var require_smtp_connection = __commonJS({
         this.alreadySecured = !!this.options.secured;
         this.port = Number(this.options.port) || (this.secureConnection ? 465 : 587);
         this.host = this.options.host || "localhost";
-        this.servername = this.options.servername ? this.options.servername : !net2.isIP(this.host) ? this.host : false;
+        this.servername = this.options.servername ? this.options.servername : !net3.isIP(this.host) ? this.host : false;
         this.allowInternalNetworkInterfaces = this.options.allowInternalNetworkInterfaces || false;
         if (typeof this.options.secure === "undefined" && this.port === 465) {
           this.secureConnection = true;
@@ -681075,7 +681075,7 @@ var require_smtp_connection = __commonJS({
       _connectToHost(opts, secure) {
         this._connectionAttemptId++;
         const currentAttemptId = this._connectionAttemptId;
-        const connectFn = secure ? tls.connect : net2.connect;
+        const connectFn = secure ? tls.connect : net3.connect;
         try {
           this._socket = connectFn(opts, () => {
             if (this._connectionAttemptId !== currentAttemptId) {
@@ -712232,7 +712232,7 @@ var OpenAICompatibleProvider = class {
                   const errMsg = typeof json.error === "string" ? json.error : json.error?.message || JSON.stringify(json.error);
                   inBandErr = new Error(`[${this.name}] SSE error: ${errMsg}`);
                 } else {
-                  delta = json?.choices?.[0]?.delta?.content;
+                  delta = extractChoiceText(json?.choices?.[0]?.delta?.content);
                 }
               } catch {
               }
@@ -712254,10 +712254,9 @@ var OpenAICompatibleProvider = class {
                 const errMsg = typeof rawJson.error === "string" ? rawJson.error : rawJson.error?.message || JSON.stringify(rawJson.error);
                 rawErr = new Error(`[${this.name}] SSE error: ${errMsg}`);
               } else {
-                const content = rawJson?.choices?.[0]?.delta?.content ?? rawJson?.choices?.[0]?.message?.content;
-                if (typeof content === "string" && content.length > 0) {
-                  rawContent = content;
-                }
+                rawContent = extractChoiceText(
+                  rawJson?.choices?.[0]?.delta?.content ?? rawJson?.choices?.[0]?.message?.content
+                );
               }
             } catch {
             }
@@ -712295,7 +712294,7 @@ var OpenAICompatibleProvider = class {
               const errMsg = typeof json.error === "string" ? json.error : json.error?.message || JSON.stringify(json.error);
               inBandErr = new Error(`[${this.name}] SSE error: ${errMsg}`);
             } else {
-              delta = json?.choices?.[0]?.delta?.content;
+              delta = extractChoiceText(json?.choices?.[0]?.delta?.content);
             }
           } catch {
           }
@@ -712434,6 +712433,23 @@ var OpenAICompatibleProvider = class {
     }
   }
 };
+function extractChoiceText(content) {
+  if (typeof content === "string") {
+    return content.length > 0 ? content : void 0;
+  }
+  if (Array.isArray(content)) {
+    let out = "";
+    for (const part of content) {
+      if (typeof part === "string") {
+        out += part;
+      } else if (part && typeof part === "object" && typeof part.text === "string") {
+        out += part.text;
+      }
+    }
+    return out.length > 0 ? out : void 0;
+  }
+  return void 0;
+}
 function parseExactRetryAfterSec(header, dateHeader) {
   if (!header) return void 0;
   const v = header.trim();
@@ -713553,12 +713569,21 @@ var RotatingLLMProvider = class {
    */
   async preStreamHandshake(req, clientSignal) {
     await this.ensureSynced();
+    const primaryModel = req.model || this.defaultModel;
+    const fallbackModel = primaryModel === "openai/gpt-4o-mini" ? "google/gemini-2.0-flash-lite-001" : "openai/gpt-4o-mini";
+    const models = primaryModel === fallbackModel ? [primaryModel] : [primaryModel, fallbackModel];
+    const serializedBody = JSON.stringify({
+      model: primaryModel,
+      models,
+      messages: req.messages,
+      max_tokens: req.maxTokens ?? 512,
+      temperature: req.temperature ?? 0.7,
+      stream: true
+    });
     const handshake = await executeWithResilientFailover(
       this.keyStore,
       this.keyConfigMap,
       async (apiKey, attemptSignal) => {
-        const primaryModel = req.model || this.defaultModel;
-        const fallbackModel = primaryModel === "openai/gpt-4o-mini" ? "google/gemini-2.0-flash-lite-001" : "openai/gpt-4o-mini";
         return fetch("https://openrouter.ai/api/v1/chat/completions", {
           method: "POST",
           headers: {
@@ -713566,14 +713591,7 @@ var RotatingLLMProvider = class {
             "Content-Type": "application/json",
             ...this.extraHeaders
           },
-          body: JSON.stringify({
-            model: primaryModel,
-            models: [primaryModel, fallbackModel],
-            messages: req.messages,
-            max_tokens: req.maxTokens ?? 512,
-            temperature: req.temperature ?? 0.7,
-            stream: true
-          }),
+          body: serializedBody,
           signal: attemptSignal
         });
       },
@@ -713656,7 +713674,30 @@ var RotatingLLMProvider = class {
         streamCooldownMs = 2e3;
         streamErrorMessage = errMsg;
       }
-      return new Error(`UPSTREAM_SSE_ERROR (${code}): ${errMsg}`);
+      const sseErr = new Error(`UPSTREAM_SSE_ERROR (${code}): ${errMsg}`);
+      if (outage.isOutage && (code === 429 || code === 503)) {
+        sseErr.status = 503;
+        sseErr.statusCode = 503;
+        sseErr.code = "UPSTREAM_MODEL_OUTAGE";
+      } else if (code === 429) {
+        sseErr.status = 429;
+        sseErr.statusCode = 429;
+        sseErr.code = "ALL_KEYS_RATE_LIMITED";
+        sseErr.retryAfterSeconds = 5;
+      } else if (code === 402 || code === 401 || code === 403 && streamCooldownMs === Infinity) {
+        sseErr.status = 503;
+        sseErr.statusCode = 503;
+        sseErr.code = "ALL_ACCOUNTS_EXHAUSTED";
+      } else if (code === 403) {
+        sseErr.status = 403;
+        sseErr.statusCode = 403;
+        sseErr.code = "UPSTREAM_CLIENT_ERROR";
+      } else {
+        const mapped = streamStatusCode || 502;
+        sseErr.status = mapped;
+        sseErr.statusCode = mapped;
+      }
+      return sseErr;
     };
     const readChunkWithTimeout = async () => {
       if (!Number.isFinite(this.chunkTimeoutMs) || this.chunkTimeoutMs <= 0) {
@@ -713726,7 +713767,7 @@ var RotatingLLMProvider = class {
                 if (json?.error) {
                   parsedErr = classifyInBandError(json);
                 } else {
-                  token = json?.choices?.[0]?.delta?.content;
+                  token = extractChoiceText(json?.choices?.[0]?.delta?.content);
                 }
               } catch {
               }
@@ -713747,10 +713788,9 @@ var RotatingLLMProvider = class {
               if (rawJson?.error) {
                 rawErr = classifyInBandError(rawJson);
               } else {
-                const content = rawJson?.choices?.[0]?.delta?.content ?? rawJson?.choices?.[0]?.message?.content;
-                if (typeof content === "string" && content.length > 0) {
-                  rawToken = content;
-                }
+                rawToken = extractChoiceText(
+                  rawJson?.choices?.[0]?.delta?.content ?? rawJson?.choices?.[0]?.message?.content
+                );
               }
             } catch {
             }
@@ -713783,7 +713823,7 @@ var RotatingLLMProvider = class {
               if (json?.error) {
                 parsedErr = classifyInBandError(json);
               } else {
-                token = json?.choices?.[0]?.delta?.content;
+                token = extractChoiceText(json?.choices?.[0]?.delta?.content);
               }
             } catch {
             }
@@ -714175,6 +714215,11 @@ var UpstashRedisKeyStore = class {
      * flushed back to Redis upon recovery so bankrupt keys are never resurrected.
      */
     this.pendingPermanentExhaustions = /* @__PURE__ */ new Map();
+    /**
+     * Operator-triggered `resetKeyToActive` mutations observed while Redis was unreachable
+     * or breaker-open, flushed upon recovery to prevent Redis EXHAUSTED / L1 ACTIVE split-brain deadlocks.
+     */
+    this.pendingActiveResets = /* @__PURE__ */ new Map();
     if (typeof urlOrConfig === "object") {
       const defConc = typeof urlOrConfig.defaultMaxConcurrency === "number" && Number.isFinite(urlOrConfig.defaultMaxConcurrency) && urlOrConfig.defaultMaxConcurrency >= 1 ? Math.floor(urlOrConfig.defaultMaxConcurrency) : 5;
       this.restUrl = urlOrConfig.restUrl.replace(/\/$/, "");
@@ -714432,36 +714477,10 @@ var UpstashRedisKeyStore = class {
       }
     }
     await this.memoryFallback.resetKeyToActive(keyId);
+    this.pendingActiveResets.set(keyId, { sibling402Ids, accountId });
     if (this.isStorageBreakerOpen()) return;
     try {
       await this.flushPendingExhaustionsToRedis();
-      const pipeline = [];
-      for (const targetId of [keyId, ...sibling402Ids]) {
-        const hashKey = `openrouter:key:${targetId}`;
-        pipeline.push([
-          "HSET",
-          hashKey,
-          "state",
-          "ACTIVE",
-          "cooldown_until",
-          "0",
-          "consecutive_429s",
-          "0",
-          "consecutive_failures",
-          "0"
-        ]);
-        pipeline.push([
-          "HDEL",
-          hashKey,
-          "canary_token",
-          "last_error_code",
-          "last_error_message"
-        ]);
-      }
-      if (accountId) {
-        pipeline.push(["DEL", `openrouter:account:${accountId}:broken`]);
-      }
-      await this.execPipeline(pipeline);
       this.recordSuccess();
     } catch (err) {
       this.recordFailure(err);
@@ -714472,13 +714491,21 @@ var UpstashRedisKeyStore = class {
     if (statusCode !== 402 && statusCode !== 401 && statusCode !== 403) {
       return;
     }
+    this.pendingActiveResets.delete(keyId);
+    const states = await this.memoryFallback.getAllStates();
+    const memState = states.find((s) => s.id === keyId);
+    if (statusCode === 402 && memState?.accountId) {
+      for (const [resetId, resetInfo] of this.pendingActiveResets.entries()) {
+        if (resetInfo.accountId === memState.accountId) {
+          this.pendingActiveResets.delete(resetId);
+        }
+      }
+    }
     if (statusCode === 402) {
       const existingPending = this.pendingPermanentExhaustions.get(keyId);
       if (existingPending && (existingPending.statusCode === 401 || existingPending.statusCode === 403)) {
         return;
       }
-      const states = await this.memoryFallback.getAllStates();
-      const memState = states.find((s) => s.id === keyId);
       if (memState?.status === "EXHAUSTED" && (memState.lastStatusCode === 401 || memState.lastStatusCode === 403)) {
         return;
       }
@@ -714489,16 +714516,57 @@ var UpstashRedisKeyStore = class {
     });
   }
   async flushPendingExhaustionsToRedis() {
-    if (this.pendingPermanentExhaustions.size === 0) return;
+    if (this.pendingPermanentExhaustions.size === 0 && this.pendingActiveResets.size === 0) {
+      return;
+    }
     if (this.inflightExhaustionFlush) {
       return this.inflightExhaustionFlush;
     }
     const runFlush = (async () => {
+      const snapshotResets = new Map(this.pendingActiveResets);
       const snapshot = new Map(this.pendingPermanentExhaustions);
-      if (snapshot.size === 0) return;
+      if (snapshot.size === 0 && snapshotResets.size === 0) return;
       const states = await this.memoryFallback.getAllStates();
       const stateMap = new Map(states.map((s) => [s.id, s]));
       const pipeline = [];
+      const clearedAccounts = /* @__PURE__ */ new Set();
+      for (const [resetKeyId, resetInfo] of snapshotResets.entries()) {
+        for (const targetId of [resetKeyId, ...resetInfo.sibling402Ids]) {
+          const cur = stateMap.get(targetId);
+          if (cur && (cur.status === "EXHAUSTED" || cur.status === "DISABLED")) {
+            continue;
+          }
+          const hashKey = `openrouter:key:${targetId}`;
+          pipeline.push([
+            "HSET",
+            hashKey,
+            "state",
+            "ACTIVE",
+            "cooldown_until",
+            "0",
+            "consecutive_429s",
+            "0",
+            "consecutive_failures",
+            "0"
+          ]);
+          pipeline.push([
+            "HDEL",
+            hashKey,
+            "canary_token",
+            "last_error_code",
+            "last_error_message"
+          ]);
+        }
+        if (resetInfo.accountId && !clearedAccounts.has(resetInfo.accountId)) {
+          const stillBroken402 = states.some(
+            (s) => s.accountId === resetInfo.accountId && s.status === "EXHAUSTED" && s.lastStatusCode === 402
+          );
+          if (!stillBroken402) {
+            clearedAccounts.add(resetInfo.accountId);
+            pipeline.push(["DEL", `openrouter:account:${resetInfo.accountId}:broken`]);
+          }
+        }
+      }
       for (const [keyId, info] of snapshot.entries()) {
         const st = stateMap.get(keyId);
         if (st && st.status !== "EXHAUSTED") {
@@ -714547,6 +714615,11 @@ var UpstashRedisKeyStore = class {
       }
       if (pipeline.length > 0) {
         await this.execPipeline(pipeline);
+      }
+      for (const [resetKeyId, flushedReset] of snapshotResets.entries()) {
+        if (this.pendingActiveResets.get(resetKeyId) === flushedReset) {
+          this.pendingActiveResets.delete(resetKeyId);
+        }
       }
       for (const [keyId, flushedInfo] of snapshot.entries()) {
         if (this.pendingPermanentExhaustions.get(keyId) === flushedInfo) {
@@ -715495,6 +715568,55 @@ function toWidgetMessage(row) {
 }
 
 // lib/url-guard.ts
+var import_net = __toESM(require("net"));
+function isPrivateOrReservedIpv4Octets(a, b, c = 0) {
+  return a === 0 || a === 10 || a === 127 || a === 100 && b >= 64 && b <= 127 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 0 && (c === 0 || c === 2) || a === 192 && b === 168 || a === 198 && (b === 18 || b === 19 || b === 51 && c === 100) || a === 203 && b === 0 && c === 113 || a >= 224;
+}
+function isBlockedPrivateOrInternalHost(rawHost, options) {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "").replace(/\.+$/, "");
+  if (!host) return true;
+  if (!host.includes(".") && !host.includes(":")) return true;
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home.arpa") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "vcap.me" || host.endsWith(".vcap.me") || host.endsWith(".nip.io") || host.endsWith(".sslip.io") || host.endsWith(".xip.io") || host.endsWith(".traefik.me")) {
+    return true;
+  }
+  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return true;
+  if (/^[0-9.]+$/.test(host)) {
+    if (!import_net.default.isIPv4(host)) return true;
+    const parts = host.split(".").map((x) => Number(x));
+    return isPrivateOrReservedIpv4Octets(parts[0], parts[1], parts[2]);
+  }
+  if (host.includes(":") || import_net.default.isIPv6(host)) {
+    if (options?.blockAllIpv6) return true;
+    if (host === "::" || host === "::1" || /^(?:0+:){7}0*1?$/.test(host) || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("64:ff9b:") || host.startsWith("2001:db8:")) {
+      return true;
+    }
+    const sixToFour = host.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/);
+    if (sixToFour) {
+      const hi = parseInt(sixToFour[1], 16);
+      const lo = parseInt(sixToFour[2], 16);
+      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
+    }
+    const mappedDotted = host.match(
+      /^(?:::(?:ffff:)?|(?:0+:){5}ffff:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
+    );
+    if (mappedDotted) {
+      return isPrivateOrReservedIpv4Octets(
+        Number(mappedDotted[1]),
+        Number(mappedDotted[2]),
+        Number(mappedDotted[3])
+      );
+    }
+    const mappedHex = host.match(
+      /^(?:::(?:ffff:)?|(?:0+:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
+    );
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
+    }
+  }
+  return false;
+}
 function isValidWidgetIconUrl(raw) {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 2048) return false;
@@ -715510,7 +715632,7 @@ function isValidWidgetIconUrl(raw) {
   }
   try {
     const parsed = new URL(trimmed);
-    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname) && !parsed.username && !parsed.password;
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname) && !parsed.username && !parsed.password && !isBlockedPrivateOrInternalHost(parsed.hostname);
   } catch {
     return false;
   }
@@ -718157,12 +718279,41 @@ var v2SmsEndpoints = async (app) => {
 };
 
 // src/endpoints/v2/llm-endpoints.ts
-var import_net = __toESM(require("net"));
+var import_net2 = __toESM(require("net"));
 var MAX_SYSTEM_CHARS = 2e4;
 var MAX_PROMPT_CHARS = 3e4;
 var MAX_IMAGES = 5;
 var MAX_REMOTE_IMAGE_BYTES = 6 * 1024 * 1024;
+var MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
 var MAX_DATA_URI_CHARS = 95e4;
+var BLOCKED_EXACT_HOSTS = /* @__PURE__ */ new Set([
+  "localhost",
+  "metadata",
+  "metadata.google.internal",
+  "instance-data",
+  "lvh.me",
+  "localtest.me",
+  "vcap.me",
+  "traefik.me"
+]);
+var BLOCKED_HOST_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".corp",
+  ".lan",
+  ".home",
+  ".home.arpa",
+  ".intranet",
+  ".private",
+  ".nip.io",
+  ".sslip.io",
+  ".xip.io",
+  ".lvh.me",
+  ".localtest.me",
+  ".vcap.me",
+  ".traefik.me"
+];
 function isPrivateOrReservedIpv4(ip) {
   const parts = ip.split(".").map((x) => Number(x));
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
@@ -718180,17 +718331,21 @@ function isPrivateOrReservedIpv4(ip) {
   if (a >= 224) return true;
   return false;
 }
-function isBlockedHost(rawHost) {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host) return true;
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host === "metadata.google.internal") {
+function isBlockedRemoteImageHost(rawHost) {
+  const strippedBrackets = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const host = strippedBrackets.replace(/\.+$/, "");
+  if (!host || host.includes("..")) return true;
+  if (BLOCKED_EXACT_HOSTS.has(host)) return true;
+  if (BLOCKED_HOST_SUFFIXES.some((sfx) => host.endsWith(sfx))) {
     return true;
   }
-  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return true;
-  if (/^[0-9.]+$/.test(host)) {
-    return import_net.default.isIPv4(host) ? isPrivateOrReservedIpv4(host) : true;
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(host)) {
+    return import_net2.default.isIPv4(host) ? isPrivateOrReservedIpv4(host) : true;
   }
-  if (host.includes(":") || import_net.default.isIPv6(host)) {
+  if (/^[0-9.]+$/.test(host)) {
+    return import_net2.default.isIPv4(host) ? isPrivateOrReservedIpv4(host) : true;
+  }
+  if (host.includes(":") || import_net2.default.isIPv6(host)) {
     return true;
   }
   return false;
@@ -718211,6 +718366,42 @@ function sniffImageMime(bytes) {
   }
   return null;
 }
+function createCombinedDeadlineSignal(timeoutMs, clientSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(
+      Object.assign(new Error(`Operation timed out after ${timeoutMs}ms`), {
+        name: "TimeoutError"
+      })
+    );
+  }, timeoutMs);
+  const onClientAbort = () => {
+    controller.abort(
+      clientSignal?.reason ?? Object.assign(new Error("Client aborted request"), { name: "AbortError" })
+    );
+  };
+  if (clientSignal) {
+    if (clientSignal.aborted) {
+      clearTimeout(timer);
+      onClientAbort();
+    } else {
+      clientSignal.addEventListener("abort", onClientAbort, { once: true });
+    }
+  }
+  const cleanup = () => {
+    clearTimeout(timer);
+    if (clientSignal) {
+      clientSignal.removeEventListener("abort", onClientAbort);
+    }
+  };
+  return {
+    signal: controller.signal,
+    isTimedOut: () => timedOut,
+    cleanup
+  };
+}
 function validateRemoteImageUrl(raw) {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 2048 || /[\s<>"'`\\\x00-\x1f\x7f]/.test(trimmed)) {
@@ -718225,48 +718416,65 @@ function validateRemoteImageUrl(raw) {
   if (parsed.protocol !== "https:") return null;
   if (parsed.username || parsed.password) return null;
   if (parsed.port && parsed.port !== "443") return null;
-  if (isBlockedHost(parsed.hostname)) return null;
+  if (isBlockedRemoteImageHost(parsed.hostname)) return null;
   return parsed;
 }
-async function resolveImageDataUri(raw) {
-  const trimmed = raw.trim();
+function prevalidateImageEntry(item) {
+  if (typeof item !== "string") {
+    return { ok: false, error: "imageUrls items must be strings" };
+  }
+  const trimmed = item.trim();
   if (!trimmed) {
-    return { ok: false, fatal: true, error: "empty imageUrl entry" };
+    return { ok: false, error: "empty imageUrl entry" };
   }
   if (trimmed.startsWith("data:")) {
     if (trimmed.length > MAX_DATA_URI_CHARS) {
-      return { ok: false, fatal: true, error: "data URI image exceeds maximum allowed size" };
+      return { ok: false, error: "data URI image exceeds maximum allowed size" };
     }
     const m = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i.exec(trimmed);
     if (!m) {
-      return { ok: false, fatal: true, error: "invalid data URI format (must be base64 jpeg/png/webp/gif)" };
+      return { ok: false, error: "invalid data URI format (must be base64 jpeg/png/webp/gif)" };
     }
     const buf = Buffer.from(m[2], "base64");
     const sniffed = sniffImageMime(buf);
     if (!sniffed) {
-      return { ok: false, fatal: true, error: "data URI payload is not a valid image binary" };
+      return { ok: false, error: "data URI payload is not a valid image binary" };
     }
-    return { ok: true, dataUri: `data:${sniffed};base64,${buf.toString("base64")}` };
+    return {
+      ok: true,
+      inlineDataUri: `data:${sniffed};base64,${buf.toString("base64")}`,
+      inlineBytes: buf.byteLength
+    };
   }
   const validUrl = validateRemoteImageUrl(trimmed);
   if (!validUrl) {
     return {
       ok: false,
-      fatal: true,
       error: "disallowed imageUrl (must be public HTTPS port 443 URL without private/IP literals)"
     };
   }
+  return { ok: true, remoteUrl: validUrl.toString() };
+}
+async function fetchRemoteImageDataUri(remoteUrl, clientSignal) {
+  if (clientSignal?.aborted) {
+    return { ok: false, fatal: false, error: "client aborted request" };
+  }
+  const deadline = createCombinedDeadlineSignal(8e3, clientSignal);
   try {
-    const resp = await fetch(validUrl.toString(), {
+    const resp = await fetch(remoteUrl, {
       method: "GET",
       redirect: "error",
-      signal: AbortSignal.timeout(8e3)
+      signal: deadline.signal
     });
     if (!resp.ok) {
+      void resp.body?.cancel().catch(() => {
+      });
       return { ok: false, fatal: false, error: `upstream image HTTP ${resp.status}` };
     }
     const cl = Number(resp.headers.get("content-length") ?? "0");
-    if (cl > MAX_REMOTE_IMAGE_BYTES) {
+    if (Number.isFinite(cl) && cl > MAX_REMOTE_IMAGE_BYTES) {
+      void resp.body?.cancel().catch(() => {
+      });
       return { ok: false, fatal: false, error: "remote image exceeds 6MB limit" };
     }
     if (!resp.body) {
@@ -718275,6 +718483,7 @@ async function resolveImageDataUri(raw) {
     const reader = resp.body.getReader();
     const chunks = [];
     let total = 0;
+    let headerChecked = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
@@ -718287,6 +718496,19 @@ async function resolveImageDataUri(raw) {
             return { ok: false, fatal: false, error: "remote image stream exceeded 6MB limit" };
           }
           chunks.push(value);
+          if (!headerChecked && total >= 12) {
+            headerChecked = true;
+            const head2 = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks.map((c) => Buffer.from(c)));
+            if (!sniffImageMime(head2)) {
+              await reader.cancel().catch(() => {
+              });
+              return {
+                ok: false,
+                fatal: false,
+                error: "remote file is not a supported image (jpeg/png/webp/gif)"
+              };
+            }
+          }
         }
       }
     } finally {
@@ -718300,10 +718522,16 @@ async function resolveImageDataUri(raw) {
     if (!mime2) {
       return { ok: false, fatal: false, error: "remote file is not a supported image (jpeg/png/webp/gif)" };
     }
-    return { ok: true, dataUri: `data:${mime2};base64,${merged.toString("base64")}` };
+    return {
+      ok: true,
+      dataUri: `data:${mime2};base64,${merged.toString("base64")}`,
+      byteLength: merged.byteLength
+    };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, fatal: false, error: msg };
+  } finally {
+    deadline.cleanup();
   }
 }
 function extractAdminCandidate(headers) {
@@ -718320,7 +718548,8 @@ var v2LlmEndpoints = async (app) => {
       async ({
         headers,
         body,
-        set
+        set,
+        request
       }) => {
         const genToken = process.env.LLM_GENERATE_TOKEN?.trim();
         const adminToken = process.env.ADMIN_TOKEN?.trim();
@@ -718356,6 +718585,15 @@ var v2LlmEndpoints = async (app) => {
           set.status = 400;
           return { success: false, error: `too many images (maximum ${MAX_IMAGES})` };
         }
+        const prevalidatedImages = [];
+        for (const item of rawImages) {
+          const pre = prevalidateImageEntry(item);
+          if (!pre.ok) {
+            set.status = 400;
+            return { success: false, error: pre.error || "invalid imageUrl" };
+          }
+          prevalidatedImages.push(pre);
+        }
         const modelOverride = typeof body?.model === "string" ? body.model.trim() : void 0;
         if (modelOverride && (modelOverride.length > 120 || /[\s\x00-\x1f\x7f]/.test(modelOverride))) {
           set.status = 400;
@@ -718363,31 +718601,56 @@ var v2LlmEndpoints = async (app) => {
         }
         const maxTokens = typeof body?.maxTokens === "number" && Number.isFinite(body.maxTokens) ? Math.max(1, Math.min(4096, Math.floor(body.maxTokens))) : 1600;
         const temperature = typeof body?.temperature === "number" && Number.isFinite(body.temperature) ? Math.max(0, Math.min(2, body.temperature)) : 0.4;
-        const provider = createLLMProvider();
+        if (request?.signal?.aborted) {
+          set.status = 499;
+          return { success: false, error: "Client aborted request." };
+        }
+        let provider;
+        try {
+          provider = createRotatingOrConfiguredProvider();
+        } catch (cfgErr) {
+          const msg = cfgErr instanceof Error ? cfgErr.message : String(cfgErr);
+          set.status = 500;
+          return { success: false, error: `[LLM configuration error] ${msg}` };
+        }
         if (!provider) {
           set.status = 503;
           return { success: false, error: "LLM provider is not configured on server" };
         }
         const resolvedParts = [];
         let loadedImages = 0;
-        if (rawImages.length > 0) {
+        let totalImageBytes = 0;
+        if (prevalidatedImages.length > 0) {
           const results = await Promise.all(
-            rawImages.map(
-              (item) => typeof item === "string" ? resolveImageDataUri(item) : Promise.resolve({ ok: false, fatal: true, error: "imageUrls items must be strings" })
+            prevalidatedImages.map(
+              (entry) => entry.inlineDataUri ? Promise.resolve({
+                ok: true,
+                dataUri: entry.inlineDataUri,
+                byteLength: entry.inlineBytes ?? 0
+              }) : fetchRemoteImageDataUri(entry.remoteUrl, request?.signal)
             )
           );
           for (const res of results) {
-            if (!res.ok) {
-              if (res.fatal) {
-                set.status = 400;
-                return { success: false, error: res.error };
-              }
+            if (!res.ok || !res.dataUri) {
               console.warn("[v2/admin/llm/generate] skipped unreachable image:", res.error);
               continue;
             }
+            const nextBytes = res.byteLength ?? 0;
+            if (totalImageBytes + nextBytes > MAX_TOTAL_IMAGE_BYTES) {
+              set.status = 413;
+              return {
+                success: false,
+                error: `combined image payload exceeds ${Math.floor(MAX_TOTAL_IMAGE_BYTES / (1024 * 1024))}MB limit`
+              };
+            }
+            totalImageBytes += nextBytes;
             resolvedParts.push({ type: "image_url", image_url: { url: res.dataUri } });
             loadedImages++;
           }
+        }
+        if (request?.signal?.aborted) {
+          set.status = 499;
+          return { success: false, error: "Client aborted request." };
         }
         const messages = [];
         if (system) {
@@ -718401,6 +718664,7 @@ var v2LlmEndpoints = async (app) => {
         } else {
           messages.push({ role: "user", content: prompt });
         }
+        const llmDeadline = createCombinedDeadlineSignal(35e3, request?.signal);
         try {
           const chunks = [];
           for await (const chunk of provider.stream(
@@ -718410,9 +718674,11 @@ var v2LlmEndpoints = async (app) => {
               maxTokens,
               temperature
             },
-            AbortSignal.timeout(35e3)
+            llmDeadline.signal
           )) {
-            chunks.push(chunk);
+            if (typeof chunk === "string" && chunk.length > 0) {
+              chunks.push(chunk);
+            }
           }
           const text = chunks.join("").trim();
           if (!text) {
@@ -718427,10 +718693,46 @@ var v2LlmEndpoints = async (app) => {
           };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
+          if (request?.signal?.aborted || err?.statusCode === 499 || err?.code === "CLIENT_ABORTED" || !llmDeadline.isTimedOut() && err?.name === "AbortError") {
+            set.status = 499;
+            return { success: false, error: "Client aborted request." };
+          }
           console.error("[v2/admin/llm/generate] failed:", message);
-          const status2 = err?.status === 429 || err?.statusCode === 429 ? 429 : 502;
-          set.status = status2;
+          if (err?.code === "ALL_KEYS_RATE_LIMITED" || err?.status === 429 || err?.statusCode === 429) {
+            set.status = 429;
+            const retrySec = typeof err?.retryAfterSeconds === "number" && err.retryAfterSeconds > 0 ? Math.max(1, Math.min(3600, Math.ceil(err.retryAfterSeconds))) : 5;
+            set.headers = set.headers || {};
+            set.headers["retry-after"] = String(retrySec);
+            return {
+              success: false,
+              error: message,
+              code: err?.code ?? "ALL_KEYS_RATE_LIMITED"
+            };
+          }
+          if (err?.code === "ALL_ACCOUNTS_EXHAUSTED" || err?.code === "UPSTREAM_MODEL_OUTAGE" || err?.code === "FAILOVER_EXHAUSTED" || err?.statusCode === 503) {
+            set.status = 503;
+            return {
+              success: false,
+              error: message,
+              ...err?.code ? { code: err.code } : {}
+            };
+          }
+          if (err?.code === "UPSTREAM_CLIENT_ERROR" && err?.statusCode === 413) {
+            set.status = 413;
+            return {
+              success: false,
+              error: message,
+              code: "UPSTREAM_CLIENT_ERROR"
+            };
+          }
+          if (llmDeadline.isTimedOut() || err?.name === "TimeoutError" || message.includes("STREAM_TIMEOUT")) {
+            set.status = 504;
+            return { success: false, error: message };
+          }
+          set.status = 502;
           return { success: false, error: message };
+        } finally {
+          llmDeadline.cleanup();
         }
       },
       {
@@ -719125,9 +719427,10 @@ var createApp = async (serverless = false) => {
         errPath = "/";
       }
       if (errPath.startsWith("/v2/admin/")) {
+        const xAdminToken = (request?.headers?.get?.("x-admin-token") || "").trim();
         const rawBearer = (request?.headers?.get?.("authorization") || "").trim();
         const bearerMatch = /^Bearer\s+(.+)$/i.exec(rawBearer);
-        const token = (request?.headers?.get?.("x-admin-token") || "").trim() || (bearerMatch ? bearerMatch[1].trim() : "");
+        const token = errPath === "/v2/admin/llm/generate" ? xAdminToken || (bearerMatch ? bearerMatch[1].trim() : "") : xAdminToken;
         if (errPath === "/v2/admin/mail/send") {
           const mailToken = process.env.MAIL_SEND_TOKEN?.trim();
           const adminToken = process.env.ADMIN_TOKEN?.trim();

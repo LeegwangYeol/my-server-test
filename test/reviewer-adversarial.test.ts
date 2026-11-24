@@ -4447,4 +4447,311 @@ describe("Adversarial Reviewer Verification Suite", () => {
       else process.env.NAVER_MAIL_PASSWORD = prevMailPass;
     }
   });
+
+  it("VULN-73: /v2/admin/llm/generate blocks trailing-dot FQDN, intranet TLD, and wildcard-DNS-rebinding SSRF URLs without network calls and enforces early non-image stream abort + 12MB aggregate cap", async () => {
+    const { isBlockedRemoteImageHost } = await import("../src/endpoints/v2/llm-endpoints");
+    expect(isBlockedRemoteImageHost("localhost.")).toBe(true);
+    expect(isBlockedRemoteImageHost("metadata.google.internal.")).toBe(true);
+    expect(isBlockedRemoteImageHost("127.0.0.1.nip.io")).toBe(true);
+    expect(isBlockedRemoteImageHost("169-254-169-254.sslip.io")).toBe(true);
+    expect(isBlockedRemoteImageHost("internal.corp.")).toBe(true);
+    expect(isBlockedRemoteImageHost("0x7f.0.0.1")).toBe(true);
+    expect(isBlockedRemoteImageHost("cdn.example.com")).toBe(false);
+
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    const prevProvider = process.env.LLM_PROVIDER;
+    const prevKey = process.env.LLM_API_KEY;
+    const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+    const origFetch = globalThis.fetch;
+
+    try {
+      process.env.ADMIN_TOKEN = "test-admin-v73";
+      process.env.LLM_PROVIDER = "gemini";
+      process.env.LLM_API_KEY = "AIzaMockKey73";
+      delete process.env.OPENROUTER_API_KEYS;
+
+      let imageSocketCalls = 0;
+      let nonImageChunksRead = 0;
+
+      globalThis.fetch = (async (input: any) => {
+        const urlStr = typeof input === "string" ? input : input.url;
+        if (urlStr.includes("cdn.example.com/not-an-image")) {
+          imageSocketCalls++;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              nonImageChunksRead++;
+              // Serve HTML chunks; should be cancelled right after first >=12 bytes!
+              controller.enqueue(new TextEncoder().encode("<!DOCTYPE html><html><body>Login"));
+              if (nonImageChunksRead > 20) controller.close();
+            },
+          });
+          return new Response(stream, { status: 200, headers: { "content-type": "text/html" } });
+        }
+        if (urlStr.includes("cdn.example.com/five-mb")) {
+          // 5MB valid PNG header + payload (3 * 5MB = 15MB > 12MB aggregate cap)
+          const buf = new Uint8Array(5 * 1024 * 1024);
+          buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+          return new Response(buf, { status: 200, headers: { "content-type": "image/png" } });
+        }
+        if (urlStr.includes("generativelanguage.googleapis.com")) {
+          return new Response(
+            'data: {"choices":[{"delta":{"content":"초안 완료"}}]}\n\ndata: [DONE]\n\n',
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        imageSocketCalls++;
+        return new Response("unexpected", { status: 500 });
+      }) as any;
+
+      const app = await createApp(true);
+
+      // 1. All SSRF bypass vectors rejected with HTTP 400 and ZERO network calls
+      for (const ssrfUrl of [
+        "https://localhost./secret.png",
+        "https://metadata.google.internal./computeMetadata/v1/",
+        "https://127.0.0.1.nip.io/admin.png",
+        "https://169-254-169-254.sslip.io/meta.jpg",
+        "https://intranet.corp/diagram.png",
+        "https://127.0.0.1./loop.png",
+      ]) {
+        const res = await app.handle(
+          new Request("http://localhost/v2/admin/llm/generate", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-admin-token": "test-admin-v73",
+            },
+            body: JSON.stringify({ prompt: "테스트", imageUrls: [ssrfUrl] }),
+          }),
+        );
+        expect(res.status).toBe(400);
+      }
+      expect(imageSocketCalls).toBe(0);
+
+      // 2. Non-image remote stream aborts after 1st chunk instead of buffering 6MB, gracefully falling back to text-only prompt
+      const nonImgRes = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v73",
+          },
+          body: JSON.stringify({
+            prompt: "현장 기록",
+            imageUrls: ["https://cdn.example.com/not-an-image"],
+          }),
+        }),
+      );
+      expect(nonImgRes.status).toBe(200);
+      const nonImgBody = (await nonImgRes.json()) as any;
+      expect(nonImgBody.imagesUsed).toBe(0);
+      expect(nonImageChunksRead).toBeLessThanOrEqual(2);
+
+      // 3. 3 x 5MB = 15MB (> 12MB aggregate limit) rejected with HTTP 413 before serializing 20MB+ JSON to LLM
+      const overCapRes = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v73",
+          },
+          body: JSON.stringify({
+            prompt: "대용량 사진",
+            imageUrls: [
+              "https://cdn.example.com/five-mb?1",
+              "https://cdn.example.com/five-mb?2",
+              "https://cdn.example.com/five-mb?3",
+            ],
+          }),
+        }),
+      );
+      expect(overCapRes.status).toBe(413);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+      if (prevProvider === undefined) delete process.env.LLM_PROVIDER;
+      else process.env.LLM_PROVIDER = prevProvider;
+      if (prevKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = prevKey;
+      if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+      else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+    }
+  });
+
+  it("VULN-74: /v2/admin/llm/generate propagates 429 Retry-After, 503 exhaustion codes, 499 client aborts, and 500 config errors cleanly", async () => {
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    const prevProvider = process.env.LLM_PROVIDER;
+    const prevKey = process.env.LLM_API_KEY;
+    const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+    const prevRetryMax = process.env.LLM_RETRY_MAX;
+    const origFetch = globalThis.fetch;
+
+    try {
+      process.env.ADMIN_TOKEN = "test-admin-v74";
+      delete process.env.OPENROUTER_API_KEYS;
+      process.env.LLM_RETRY_MAX = "0";
+
+      let mode: "429" | "402" = "429";
+      globalThis.fetch = (async () => {
+        if (mode === "429") {
+          return new Response(JSON.stringify({ error: { message: "Rate limit hit" } }), {
+            status: 429,
+            statusText: "Too Many Requests",
+            headers: { "retry-after": "19" },
+          });
+        }
+        return new Response("Insufficient balance", {
+          status: 402,
+          statusText: "Payment Required",
+        });
+      }) as any;
+
+      const app = await createApp(true);
+
+      // 1. Misconfigured LLM_PROVIDER returns clean 500 [LLM configuration error]
+      process.env.LLM_PROVIDER = "invalid_vendor_74";
+      process.env.LLM_API_KEY = "sk-74";
+      const cfgRes = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v74",
+          },
+          body: JSON.stringify({ prompt: "hello" }),
+        }),
+      );
+      expect(cfgRes.status).toBe(500);
+      expect(((await cfgRes.json()) as any).error).toContain("[LLM configuration error]");
+
+      // 2. Upstream 429 surfaces HTTP 429 + Retry-After: 19
+      process.env.LLM_PROVIDER = "gemini";
+      const rlRes = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v74",
+          },
+          body: JSON.stringify({ prompt: "hello" }),
+        }),
+      );
+      expect(rlRes.status).toBe(429);
+      expect(rlRes.headers.get("retry-after")).toBe("19");
+
+      // 3. Upstream 402 surfaces HTTP 503 + code ALL_ACCOUNTS_EXHAUSTED
+      mode = "402";
+      const exRes = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v74",
+          },
+          body: JSON.stringify({ prompt: "hello" }),
+        }),
+      );
+      expect(exRes.status).toBe(503);
+      expect(((await exRes.json()) as any).code).toBe("ALL_ACCOUNTS_EXHAUSTED");
+
+      // 4. Pre-aborted client signal returns HTTP 499 immediately without upstream fetch
+      const ac = new AbortController();
+      ac.abort();
+      const abortRes = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v74",
+          },
+          body: JSON.stringify({ prompt: "hello" }),
+          signal: ac.signal,
+        }),
+      );
+      expect(abortRes.status).toBe(499);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+      if (prevProvider === undefined) delete process.env.LLM_PROVIDER;
+      else process.env.LLM_PROVIDER = prevProvider;
+      if (prevKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = prevKey;
+      if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+      else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+      if (prevRetryMax === undefined) delete process.env.LLM_RETRY_MAX;
+      else process.env.LLM_RETRY_MAX = prevRetryMax;
+    }
+  });
+
+  it("VULN-75: LLM providers extract structured multimodal array delta.content safely and .onError scopes Authorization: Bearer strictly to /v2/admin/llm/generate", async () => {
+    const { OpenAICompatibleProvider, extractChoiceText } = await import(
+      "../lib/llm/openai-compatible"
+    );
+    expect(
+      extractChoiceText([
+        { type: "text", text: "안녕" },
+        { type: "image_url", image_url: { url: "https://x" } },
+        { type: "text", text: "하세요" },
+      ]),
+    ).toBe("안녕하세요");
+    expect(extractChoiceText({ unexpected: true })).toBeUndefined();
+
+    const origFetch = globalThis.fetch;
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          'data: {"choices":[{"delta":{"content":[{"type":"text","text":"멀티모달 "},{"type":"text","text":"성공"}]}}]}\n\n' +
+            'data: {"choices":[{"delta":{"content":{"nonText":1}}}]}\n\n' +
+            "data: [DONE]\n\n",
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        )) as any;
+
+      const provider = new OpenAICompatibleProvider({
+        name: "gemini",
+        baseUrl: "https://mock-gemini-75.local/v1beta/openai",
+        apiKey: "sk-75",
+        defaultModel: "gemini-3.5-flash-lite",
+      });
+      const chunks: string[] = [];
+      for await (const c of provider.stream({ messages: [{ role: "user", content: "hi" }] })) {
+        chunks.push(c);
+      }
+      expect(chunks.join("")).toBe("멀티모달 성공");
+
+      // Non-llm/generate admin endpoints must reject Authorization: Bearer (without X-Admin-Token) with 401 even on invalid body (no 422 schema oracle)
+      process.env.ADMIN_TOKEN = "test-admin-v75";
+      const app = await createApp(true);
+      const nonLlmBearerRes = await app.handle(
+        new Request("http://localhost/v2/admin/widgets/upsert", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer test-admin-v75",
+          },
+          body: JSON.stringify({}),
+        }),
+      );
+      expect(nonLlmBearerRes.status).toBe(401);
+
+      // Whereas /v2/admin/llm/generate explicitly supports Authorization: Bearer -> reaches validation (422 on missing prompt)
+      const llmBearerRes = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer test-admin-v75",
+          },
+          body: JSON.stringify({}),
+        }),
+      );
+      expect(llmBearerRes.status).toBe(422);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+    }
+  });
 });

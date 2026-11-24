@@ -1,13 +1,45 @@
 import { t } from "elysia";
 import net from "net";
-import { createLLMProvider, type ChatContentPart, type ChatMessage } from "../../../lib/llm";
+import type { ChatContentPart, ChatMessage } from "../../../lib/llm";
+import { createRotatingOrConfiguredProvider } from "../../../lib/llm/factory";
 import { timingSafeMatch } from "./widget-endpoints";
 
 const MAX_SYSTEM_CHARS = 20_000;
 const MAX_PROMPT_CHARS = 30_000;
 const MAX_IMAGES = 5;
 const MAX_REMOTE_IMAGE_BYTES = 6 * 1024 * 1024; // 6MB per remote image
+const MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024; // 12MB aggregate cap across all images
 const MAX_DATA_URI_CHARS = 950_000; // Fits safely inside 1MB JSON body guard
+
+const BLOCKED_EXACT_HOSTS = new Set([
+  "localhost",
+  "metadata",
+  "metadata.google.internal",
+  "instance-data",
+  "lvh.me",
+  "localtest.me",
+  "vcap.me",
+  "traefik.me",
+]);
+
+const BLOCKED_HOST_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".corp",
+  ".lan",
+  ".home",
+  ".home.arpa",
+  ".intranet",
+  ".private",
+  ".nip.io",
+  ".sslip.io",
+  ".xip.io",
+  ".lvh.me",
+  ".localtest.me",
+  ".vcap.me",
+  ".traefik.me",
+];
 
 function isPrivateOrReservedIpv4(ip: string): boolean {
   const parts = ip.split(".").map((x) => Number(x));
@@ -27,20 +59,19 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
   return false;
 }
 
-function isBlockedHost(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host) return true;
-  if (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host === "metadata.google.internal"
-  ) {
+export function isBlockedRemoteImageHost(rawHost: string): boolean {
+  const strippedBrackets = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  // Strip trailing DNS root dots so `localhost.` or `metadata.google.internal.` cannot bypass SSRF guards
+  const host = strippedBrackets.replace(/\.+$/, "");
+  if (!host || host.includes("..")) return true;
+  if (BLOCKED_EXACT_HOSTS.has(host)) return true;
+  if (BLOCKED_HOST_SUFFIXES.some((sfx) => host.endsWith(sfx))) {
     return true;
   }
-  // Block shorthand/hex/octal numeric hostnames
-  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return true;
+  // Block shorthand/hex/octal numeric hostnames (single or dotted)
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(host)) {
+    return net.isIPv4(host) ? isPrivateOrReservedIpv4(host) : true;
+  }
   if (/^[0-9.]+$/.test(host)) {
     return net.isIPv4(host) ? isPrivateOrReservedIpv4(host) : true;
   }
@@ -97,6 +128,59 @@ function sniffImageMime(bytes: Uint8Array): string | null {
   return null;
 }
 
+interface ImageResolveResult {
+  ok: boolean;
+  dataUri?: string;
+  byteLength?: number;
+  fatal?: boolean;
+  error?: string;
+}
+
+function createCombinedDeadlineSignal(
+  timeoutMs: number,
+  clientSignal?: AbortSignal,
+): { signal: AbortSignal; isTimedOut: () => boolean; cleanup: () => void } {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(
+      Object.assign(new Error(`Operation timed out after ${timeoutMs}ms`), {
+        name: "TimeoutError",
+      }),
+    );
+  }, timeoutMs);
+
+  const onClientAbort = () => {
+    controller.abort(
+      clientSignal?.reason ??
+        Object.assign(new Error("Client aborted request"), { name: "AbortError" }),
+    );
+  };
+
+  if (clientSignal) {
+    if (clientSignal.aborted) {
+      clearTimeout(timer);
+      onClientAbort();
+    } else {
+      clientSignal.addEventListener("abort", onClientAbort, { once: true });
+    }
+  }
+
+  const cleanup = () => {
+    clearTimeout(timer);
+    if (clientSignal) {
+      clientSignal.removeEventListener("abort", onClientAbort);
+    }
+  };
+
+  return {
+    signal: controller.signal,
+    isTimedOut: () => timedOut,
+    cleanup,
+  };
+}
+
 function validateRemoteImageUrl(raw: string): URL | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 2048 || /[\s<>"'`\\\x00-\x1f\x7f]/.test(trimmed)) {
@@ -111,56 +195,77 @@ function validateRemoteImageUrl(raw: string): URL | null {
   if (parsed.protocol !== "https:") return null;
   if (parsed.username || parsed.password) return null;
   if (parsed.port && parsed.port !== "443") return null;
-  if (isBlockedHost(parsed.hostname)) return null;
+  if (isBlockedRemoteImageHost(parsed.hostname)) return null;
   return parsed;
 }
 
-async function resolveImageDataUri(
-  raw: string,
-): Promise<{ ok: true; dataUri: string } | { ok: false; fatal: boolean; error: string }> {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return { ok: false, fatal: true, error: "empty imageUrl entry" };
-  }
+interface PrevalidatedImage {
+  ok: boolean;
+  inlineDataUri?: string;
+  inlineBytes?: number;
+  remoteUrl?: string;
+  error?: string;
+}
 
-  // Case 1: Inline data URI
+function prevalidateImageEntry(item: unknown): PrevalidatedImage {
+  if (typeof item !== "string") {
+    return { ok: false, error: "imageUrls items must be strings" };
+  }
+  const trimmed = item.trim();
+  if (!trimmed) {
+    return { ok: false, error: "empty imageUrl entry" };
+  }
   if (trimmed.startsWith("data:")) {
     if (trimmed.length > MAX_DATA_URI_CHARS) {
-      return { ok: false, fatal: true, error: "data URI image exceeds maximum allowed size" };
+      return { ok: false, error: "data URI image exceeds maximum allowed size" };
     }
     const m = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i.exec(trimmed);
     if (!m) {
-      return { ok: false, fatal: true, error: "invalid data URI format (must be base64 jpeg/png/webp/gif)" };
+      return { ok: false, error: "invalid data URI format (must be base64 jpeg/png/webp/gif)" };
     }
     const buf = Buffer.from(m[2], "base64");
     const sniffed = sniffImageMime(buf);
     if (!sniffed) {
-      return { ok: false, fatal: true, error: "data URI payload is not a valid image binary" };
+      return { ok: false, error: "data URI payload is not a valid image binary" };
     }
-    return { ok: true, dataUri: `data:${sniffed};base64,${buf.toString("base64")}` };
+    return {
+      ok: true,
+      inlineDataUri: `data:${sniffed};base64,${buf.toString("base64")}`,
+      inlineBytes: buf.byteLength,
+    };
   }
-
-  // Case 2: Remote HTTPS image URL
   const validUrl = validateRemoteImageUrl(trimmed);
   if (!validUrl) {
     return {
       ok: false,
-      fatal: true,
       error: "disallowed imageUrl (must be public HTTPS port 443 URL without private/IP literals)",
     };
   }
+  return { ok: true, remoteUrl: validUrl.toString() };
+}
 
+async function fetchRemoteImageDataUri(
+  remoteUrl: string,
+  clientSignal?: AbortSignal,
+): Promise<ImageResolveResult> {
+  if (clientSignal?.aborted) {
+    return { ok: false, fatal: false, error: "client aborted request" };
+  }
+
+  const deadline = createCombinedDeadlineSignal(8_000, clientSignal);
   try {
-    const resp = await fetch(validUrl.toString(), {
+    const resp = await fetch(remoteUrl, {
       method: "GET",
       redirect: "error",
-      signal: AbortSignal.timeout(8_000),
+      signal: deadline.signal,
     });
     if (!resp.ok) {
+      void resp.body?.cancel().catch(() => {});
       return { ok: false, fatal: false, error: `upstream image HTTP ${resp.status}` };
     }
     const cl = Number(resp.headers.get("content-length") ?? "0");
-    if (cl > MAX_REMOTE_IMAGE_BYTES) {
+    if (Number.isFinite(cl) && cl > MAX_REMOTE_IMAGE_BYTES) {
+      void resp.body?.cancel().catch(() => {});
       return { ok: false, fatal: false, error: "remote image exceeds 6MB limit" };
     }
     if (!resp.body) {
@@ -169,6 +274,7 @@ async function resolveImageDataUri(
     const reader = resp.body.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
+    let headerChecked = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
@@ -180,6 +286,22 @@ async function resolveImageDataUri(
             return { ok: false, fatal: false, error: "remote image stream exceeded 6MB limit" };
           }
           chunks.push(value);
+          // Early magic-byte check as soon as >= 12 bytes arrive so HTML/JSON/video streams abort before buffering 6MB
+          if (!headerChecked && total >= 12) {
+            headerChecked = true;
+            const head =
+              chunks.length === 1
+                ? chunks[0]
+                : Buffer.concat(chunks.map((c) => Buffer.from(c)));
+            if (!sniffImageMime(head)) {
+              await reader.cancel().catch(() => {});
+              return {
+                ok: false,
+                fatal: false,
+                error: "remote file is not a supported image (jpeg/png/webp/gif)",
+              };
+            }
+          }
         }
       }
     } finally {
@@ -194,10 +316,16 @@ async function resolveImageDataUri(
     if (!mime) {
       return { ok: false, fatal: false, error: "remote file is not a supported image (jpeg/png/webp/gif)" };
     }
-    return { ok: true, dataUri: `data:${mime};base64,${merged.toString("base64")}` };
+    return {
+      ok: true,
+      dataUri: `data:${mime};base64,${merged.toString("base64")}`,
+      byteLength: merged.byteLength,
+    };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, fatal: false, error: msg };
+  } finally {
+    deadline.cleanup();
   }
 }
 
@@ -225,9 +353,11 @@ export const v2LlmEndpoints = async (app: any) => {
         headers,
         body,
         set,
+        request,
       }: {
         headers: Record<string, string | undefined>;
-        set: { status?: number | string };
+        set: { status?: number | string; headers?: Record<string, string> };
+        request?: Request;
         body: {
           system?: string;
           prompt: string;
@@ -278,6 +408,20 @@ export const v2LlmEndpoints = async (app: any) => {
           return { success: false, error: `too many images (maximum ${MAX_IMAGES})` };
         }
 
+        const prevalidatedImages: Array<{
+          inlineDataUri?: string;
+          inlineBytes?: number;
+          remoteUrl?: string;
+        }> = [];
+        for (const item of rawImages) {
+          const pre = prevalidateImageEntry(item);
+          if (!pre.ok) {
+            set.status = 400;
+            return { success: false, error: pre.error || "invalid imageUrl" };
+          }
+          prevalidatedImages.push(pre);
+        }
+
         const modelOverride = typeof body?.model === "string" ? body.model.trim() : undefined;
         if (
           modelOverride &&
@@ -296,7 +440,19 @@ export const v2LlmEndpoints = async (app: any) => {
             ? Math.max(0, Math.min(2, body.temperature))
             : 0.4;
 
-        const provider = createLLMProvider();
+        if (request?.signal?.aborted) {
+          set.status = 499;
+          return { success: false, error: "Client aborted request." };
+        }
+
+        let provider;
+        try {
+          provider = createRotatingOrConfiguredProvider();
+        } catch (cfgErr) {
+          const msg = cfgErr instanceof Error ? cfgErr.message : String(cfgErr);
+          set.status = 500;
+          return { success: false, error: `[LLM configuration error] ${msg}` };
+        }
         if (!provider) {
           set.status = 503;
           return { success: false, error: "LLM provider is not configured on server" };
@@ -304,26 +460,41 @@ export const v2LlmEndpoints = async (app: any) => {
 
         const resolvedParts: ChatContentPart[] = [];
         let loadedImages = 0;
-        if (rawImages.length > 0) {
+        let totalImageBytes = 0;
+        if (prevalidatedImages.length > 0) {
           const results = await Promise.all(
-            rawImages.map((item) =>
-              typeof item === "string"
-                ? resolveImageDataUri(item)
-                : Promise.resolve({ ok: false as const, fatal: true, error: "imageUrls items must be strings" }),
+            prevalidatedImages.map((entry) =>
+              entry.inlineDataUri
+                ? Promise.resolve<ImageResolveResult>({
+                    ok: true,
+                    dataUri: entry.inlineDataUri,
+                    byteLength: entry.inlineBytes ?? 0,
+                  })
+                : fetchRemoteImageDataUri(entry.remoteUrl!, request?.signal),
             ),
           );
           for (const res of results) {
-            if (!res.ok) {
-              if (res.fatal) {
-                set.status = 400;
-                return { success: false, error: res.error };
-              }
+            if (!res.ok || !res.dataUri) {
               console.warn("[v2/admin/llm/generate] skipped unreachable image:", res.error);
               continue;
             }
+            const nextBytes = res.byteLength ?? 0;
+            if (totalImageBytes + nextBytes > MAX_TOTAL_IMAGE_BYTES) {
+              set.status = 413;
+              return {
+                success: false,
+                error: `combined image payload exceeds ${Math.floor(MAX_TOTAL_IMAGE_BYTES / (1024 * 1024))}MB limit`,
+              };
+            }
+            totalImageBytes += nextBytes;
             resolvedParts.push({ type: "image_url", image_url: { url: res.dataUri } });
             loadedImages++;
           }
+        }
+
+        if (request?.signal?.aborted) {
+          set.status = 499;
+          return { success: false, error: "Client aborted request." };
         }
 
         const messages: ChatMessage[] = [];
@@ -339,6 +510,7 @@ export const v2LlmEndpoints = async (app: any) => {
           messages.push({ role: "user", content: prompt });
         }
 
+        const llmDeadline = createCombinedDeadlineSignal(35_000, request?.signal);
         try {
           const chunks: string[] = [];
           for await (const chunk of provider.stream(
@@ -348,9 +520,11 @@ export const v2LlmEndpoints = async (app: any) => {
               maxTokens,
               temperature,
             },
-            AbortSignal.timeout(35_000),
+            llmDeadline.signal,
           )) {
-            chunks.push(chunk);
+            if (typeof chunk === "string" && chunk.length > 0) {
+              chunks.push(chunk);
+            }
           }
           const text = chunks.join("").trim();
           if (!text) {
@@ -365,13 +539,74 @@ export const v2LlmEndpoints = async (app: any) => {
           };
         } catch (err: any) {
           const message = err instanceof Error ? err.message : String(err);
+
+          if (
+            request?.signal?.aborted ||
+            err?.statusCode === 499 ||
+            err?.code === "CLIENT_ABORTED" ||
+            (!llmDeadline.isTimedOut() && err?.name === "AbortError")
+          ) {
+            set.status = 499;
+            return { success: false, error: "Client aborted request." };
+          }
+
           console.error("[v2/admin/llm/generate] failed:", message);
-          const status =
-            err?.status === 429 || err?.statusCode === 429
-              ? 429
-              : 502;
-          set.status = status;
+
+          if (
+            err?.code === "ALL_KEYS_RATE_LIMITED" ||
+            err?.status === 429 ||
+            err?.statusCode === 429
+          ) {
+            set.status = 429;
+            const retrySec =
+              typeof err?.retryAfterSeconds === "number" && err.retryAfterSeconds > 0
+                ? Math.max(1, Math.min(3600, Math.ceil(err.retryAfterSeconds)))
+                : 5;
+            set.headers = set.headers || {};
+            set.headers["retry-after"] = String(retrySec);
+            return {
+              success: false,
+              error: message,
+              code: err?.code ?? "ALL_KEYS_RATE_LIMITED",
+            };
+          }
+
+          if (
+            err?.code === "ALL_ACCOUNTS_EXHAUSTED" ||
+            err?.code === "UPSTREAM_MODEL_OUTAGE" ||
+            err?.code === "FAILOVER_EXHAUSTED" ||
+            err?.statusCode === 503
+          ) {
+            set.status = 503;
+            return {
+              success: false,
+              error: message,
+              ...(err?.code ? { code: err.code } : {}),
+            };
+          }
+
+          if (err?.code === "UPSTREAM_CLIENT_ERROR" && err?.statusCode === 413) {
+            set.status = 413;
+            return {
+              success: false,
+              error: message,
+              code: "UPSTREAM_CLIENT_ERROR",
+            };
+          }
+
+          if (
+            llmDeadline.isTimedOut() ||
+            err?.name === "TimeoutError" ||
+            message.includes("STREAM_TIMEOUT")
+          ) {
+            set.status = 504;
+            return { success: false, error: message };
+          }
+
+          set.status = 502;
           return { success: false, error: message };
+        } finally {
+          llmDeadline.cleanup();
         }
       },
       {

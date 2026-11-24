@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeAll } from "bun:test";
+import { describe, expect, it, beforeAll, afterAll } from "bun:test";
 import { createApp } from "../src/app";
 
 type App = Awaited<ReturnType<typeof createApp>>;
@@ -6,10 +6,25 @@ type App = Awaited<ReturnType<typeof createApp>>;
 describe("POST /v2/admin/llm/generate — Central Multimodal LLM Gateway", () => {
   let app: App;
   const TEST_TOKEN = "test-admin-secret-token";
+  const prevAdminToken = process.env.ADMIN_TOKEN;
+  const prevGenToken = process.env.LLM_GENERATE_TOKEN;
+  const prevProvider = process.env.LLM_PROVIDER;
+  const prevApiKey = process.env.LLM_API_KEY;
 
   beforeAll(async () => {
     process.env.ADMIN_TOKEN = TEST_TOKEN;
     app = await createApp(true);
+  });
+
+  afterAll(() => {
+    if (prevAdminToken === undefined) delete process.env.ADMIN_TOKEN;
+    else process.env.ADMIN_TOKEN = prevAdminToken;
+    if (prevGenToken === undefined) delete process.env.LLM_GENERATE_TOKEN;
+    else process.env.LLM_GENERATE_TOKEN = prevGenToken;
+    if (prevProvider === undefined) delete process.env.LLM_PROVIDER;
+    else process.env.LLM_PROVIDER = prevProvider;
+    if (prevApiKey === undefined) delete process.env.LLM_API_KEY;
+    else process.env.LLM_API_KEY = prevApiKey;
   });
 
   const post = (body: unknown, headers: Record<string, string> = {}) =>

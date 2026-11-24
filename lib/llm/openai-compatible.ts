@@ -196,7 +196,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
                       : json.error?.message || JSON.stringify(json.error);
                   inBandErr = new Error(`[${this.name}] SSE error: ${errMsg}`);
                 } else {
-                  delta = json?.choices?.[0]?.delta?.content;
+                  delta = extractChoiceText(json?.choices?.[0]?.delta?.content);
                 }
               } catch {
                 /* Skip malformed/keep-alive frames silently. */
@@ -222,12 +222,10 @@ export class OpenAICompatibleProvider implements LLMProvider {
                     : rawJson.error?.message || JSON.stringify(rawJson.error);
                 rawErr = new Error(`[${this.name}] SSE error: ${errMsg}`);
               } else {
-                const content =
+                rawContent = extractChoiceText(
                   rawJson?.choices?.[0]?.delta?.content ??
-                  rawJson?.choices?.[0]?.message?.content;
-                if (typeof content === "string" && content.length > 0) {
-                  rawContent = content;
-                }
+                    rawJson?.choices?.[0]?.message?.content,
+                );
               }
             } catch {
               /* Ignore non-JSON bodies */
@@ -271,7 +269,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
                   : json.error?.message || JSON.stringify(json.error);
               inBandErr = new Error(`[${this.name}] SSE error: ${errMsg}`);
             } else {
-              delta = json?.choices?.[0]?.delta?.content;
+              delta = extractChoiceText(json?.choices?.[0]?.delta?.content);
             }
           } catch {
             /* Skip malformed/keep-alive frames silently. */
@@ -440,6 +438,24 @@ export class OpenAICompatibleProvider implements LLMProvider {
       throw httpErr;
     }
   }
+}
+
+export function extractChoiceText(content: unknown): string | undefined {
+  if (typeof content === "string") {
+    return content.length > 0 ? content : undefined;
+  }
+  if (Array.isArray(content)) {
+    let out = "";
+    for (const part of content) {
+      if (typeof part === "string") {
+        out += part;
+      } else if (part && typeof part === "object" && typeof (part as any).text === "string") {
+        out += (part as any).text;
+      }
+    }
+    return out.length > 0 ? out : undefined;
+  }
+  return undefined;
 }
 
 function parseExactRetryAfterSec(

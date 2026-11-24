@@ -387,7 +387,7 @@ describe("Sequential 28 Endpoints Full Verification Suite", () => {
       expect(resNoAuth.status).toBe(401);
     });
 
-    it("[27/28] POST /v2/admin/sms/send -> 401 without valid token", async () => {
+    it("[27/29] POST /v2/admin/sms/send -> 401 without valid token", async () => {
       const resNoAuth = await app.handle(
         jsonPost("/v2/admin/sms/send", {
           to: "01012345678",
@@ -396,13 +396,31 @@ describe("Sequential 28 Endpoints Full Verification Suite", () => {
       );
       expect(resNoAuth.status).toBe(401);
     });
+
+    it("[28/29] POST /v2/admin/llm/generate -> 401 without valid token", async () => {
+      const resNoAuth = await app.handle(
+        jsonPost("/v2/admin/llm/generate", {
+          prompt: "Test generation",
+        }),
+      );
+      expect(resNoAuth.status).toBe(401);
+
+      const resWrongAuth = await app.handle(
+        jsonPost(
+          "/v2/admin/llm/generate",
+          { prompt: "Test generation" },
+          { "x-admin-token": "wrong-secret" },
+        ),
+      );
+      expect(resWrongAuth.status).toBe(401);
+    });
   });
 
   // ==========================================
   // Section 5: Serverless Platform Sanity (1 endpoint)
   // ==========================================
   describe("Category 5: Serverless Infra & Parity", () => {
-    it("[28/28] GET /api/hello -> 200 OK (Platform Health & Sanity)", async () => {
+    it("[29/29] GET /api/hello -> 200 OK (Platform Health & Sanity)", async () => {
       const res = await app.handle(req("/api/hello"));
       expect(res.status).toBe(200);
       const data = (await res.json()) as any;

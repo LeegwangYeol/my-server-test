@@ -428,9 +428,13 @@ export const createApp = async (serverless = false) => {
           errPath = "/";
         }
         if (errPath.startsWith("/v2/admin/")) {
+          const xAdminToken = (request?.headers?.get?.("x-admin-token") || "").trim();
           const rawBearer = (request?.headers?.get?.("authorization") || "").trim();
           const bearerMatch = /^Bearer\s+(.+)$/i.exec(rawBearer);
-          const token = (request?.headers?.get?.("x-admin-token") || "").trim() || (bearerMatch ? bearerMatch[1].trim() : "");
+          const token =
+            errPath === "/v2/admin/llm/generate"
+              ? xAdminToken || (bearerMatch ? bearerMatch[1].trim() : "")
+              : xAdminToken;
 
           if (errPath === "/v2/admin/mail/send") {
             const mailToken = process.env.MAIL_SEND_TOKEN?.trim();

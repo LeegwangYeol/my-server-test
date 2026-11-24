@@ -4,6 +4,7 @@
  */
 
 import type { LLMProvider, LLMStreamRequest } from "./types";
+import { extractChoiceText } from "./openai-compatible";
 import type { IKeyStore, KeyConfig } from "./key-manager/types";
 import {
   HealthAndCooldownEngine,
@@ -102,15 +103,29 @@ export class RotatingLLMProvider implements LLMProvider {
   ): Promise<HandshakeResult> {
     await this.ensureSynced();
 
+    const primaryModel = req.model || this.defaultModel;
+    const fallbackModel =
+      primaryModel === "openai/gpt-4o-mini"
+        ? "google/gemini-2.0-flash-lite-001"
+        : "openai/gpt-4o-mini";
+    const models =
+      primaryModel === fallbackModel
+        ? [primaryModel]
+        : [primaryModel, fallbackModel];
+    // Serialize payload once before failover loop so multi-MB multimodal prompts are not re-serialized per attempt
+    const serializedBody = JSON.stringify({
+      model: primaryModel,
+      models,
+      messages: req.messages,
+      max_tokens: req.maxTokens ?? 512,
+      temperature: req.temperature ?? 0.7,
+      stream: true,
+    });
+
     const handshake = await executeWithResilientFailover(
       this.keyStore,
       this.keyConfigMap,
       async (apiKey: string, attemptSignal?: AbortSignal) => {
-        const primaryModel = req.model || this.defaultModel;
-        const fallbackModel =
-          primaryModel === "openai/gpt-4o-mini"
-            ? "google/gemini-2.0-flash-lite-001"
-            : "openai/gpt-4o-mini";
         return fetch("https://openrouter.ai/api/v1/chat/completions", {
           method: "POST",
           headers: {
@@ -118,14 +133,7 @@ export class RotatingLLMProvider implements LLMProvider {
             "Content-Type": "application/json",
             ...this.extraHeaders,
           },
-          body: JSON.stringify({
-            model: primaryModel,
-            models: [primaryModel, fallbackModel],
-            messages: req.messages,
-            max_tokens: req.maxTokens ?? 512,
-            temperature: req.temperature ?? 0.7,
-            stream: true,
-          }),
+          body: serializedBody,
           signal: attemptSignal,
         });
       },
@@ -238,7 +246,39 @@ export class RotatingLLMProvider implements LLMProvider {
         streamCooldownMs = 2000;
         streamErrorMessage = errMsg;
       }
-      return new Error(`UPSTREAM_SSE_ERROR (${code}): ${errMsg}`);
+      const sseErr = new Error(`UPSTREAM_SSE_ERROR (${code}): ${errMsg}`) as Error & {
+        status?: number;
+        statusCode?: number;
+        code?: string;
+        retryAfterSeconds?: number;
+      };
+      if (outage.isOutage && (code === 429 || code === 503)) {
+        sseErr.status = 503;
+        sseErr.statusCode = 503;
+        sseErr.code = "UPSTREAM_MODEL_OUTAGE";
+      } else if (code === 429) {
+        sseErr.status = 429;
+        sseErr.statusCode = 429;
+        sseErr.code = "ALL_KEYS_RATE_LIMITED";
+        sseErr.retryAfterSeconds = 5;
+      } else if (
+        code === 402 ||
+        code === 401 ||
+        (code === 403 && streamCooldownMs === Infinity)
+      ) {
+        sseErr.status = 503;
+        sseErr.statusCode = 503;
+        sseErr.code = "ALL_ACCOUNTS_EXHAUSTED";
+      } else if (code === 403) {
+        sseErr.status = 403;
+        sseErr.statusCode = 403;
+        sseErr.code = "UPSTREAM_CLIENT_ERROR";
+      } else {
+        const mapped = streamStatusCode || 502;
+        sseErr.status = mapped;
+        sseErr.statusCode = mapped;
+      }
+      return sseErr;
     };
 
     const readChunkWithTimeout = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
@@ -311,7 +351,7 @@ export class RotatingLLMProvider implements LLMProvider {
                 if (json?.error) {
                   parsedErr = classifyInBandError(json);
                 } else {
-                  token = json?.choices?.[0]?.delta?.content;
+                  token = extractChoiceText(json?.choices?.[0]?.delta?.content);
                 }
               } catch {
                 // Ignore partial or unparseable SSE frame
@@ -333,12 +373,10 @@ export class RotatingLLMProvider implements LLMProvider {
               if (rawJson?.error) {
                 rawErr = classifyInBandError(rawJson);
               } else {
-                const content =
+                rawToken = extractChoiceText(
                   rawJson?.choices?.[0]?.delta?.content ??
-                  rawJson?.choices?.[0]?.message?.content;
-                if (typeof content === "string" && content.length > 0) {
-                  rawToken = content;
-                }
+                    rawJson?.choices?.[0]?.message?.content,
+                );
               }
             } catch {
               // Ignore non-JSON bodies
@@ -375,7 +413,7 @@ export class RotatingLLMProvider implements LLMProvider {
               if (json?.error) {
                 parsedErr = classifyInBandError(json);
               } else {
-                token = json?.choices?.[0]?.delta?.content;
+                token = extractChoiceText(json?.choices?.[0]?.delta?.content);
               }
             } catch {
               // Ignore partial or unparseable SSE frame

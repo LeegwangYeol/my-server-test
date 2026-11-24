@@ -148,7 +148,7 @@ async function runLocalAndRemoteAudit() {
       expected: 413,
     },
 
-    // --- 4. Admin Guard Verification (11 endpoints fail-closed 401) ---
+    // --- 4. Admin Guard Verification (12 endpoints fail-closed 401) ---
     {
       name: "Admin Widgets List (Missing Token -> 401)",
       method: "POST",
@@ -224,6 +224,13 @@ async function runLocalAndRemoteAudit() {
       method: "POST",
       path: "/v2/admin/sms/send",
       body: { to: "01000000000", text: "test" },
+      expected: 401,
+    },
+    {
+      name: "Admin LLM Generate (Missing Token -> 401)",
+      method: "POST",
+      path: "/v2/admin/llm/generate",
+      body: { prompt: "audit ping" },
       expected: 401,
     },
 
