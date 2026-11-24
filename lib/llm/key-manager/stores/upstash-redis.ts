@@ -54,6 +54,14 @@ export class UpstashRedisKeyStore implements IKeyStore {
     string,
     { statusCode: number; errMsg: string }
   >();
+  /**
+   * Operator-triggered `resetKeyToActive` mutations observed while Redis was unreachable
+   * or breaker-open, flushed upon recovery to prevent Redis EXHAUSTED / L1 ACTIVE split-brain deadlocks.
+   */
+  private readonly pendingActiveResets = new Map<
+    string,
+    { sibling402Ids: string[]; accountId?: string }
+  >();
 
   constructor(
     urlOrConfig: string | UpstashRedisConfig,
@@ -387,38 +395,12 @@ export class UpstashRedisKeyStore implements IKeyStore {
       }
     }
     await this.memoryFallback.resetKeyToActive(keyId);
+    this.pendingActiveResets.set(keyId, { sibling402Ids, accountId });
 
     if (this.isStorageBreakerOpen()) return;
 
     try {
       await this.flushPendingExhaustionsToRedis();
-      const pipeline: any[][] = [];
-      for (const targetId of [keyId, ...sibling402Ids]) {
-        const hashKey = `openrouter:key:${targetId}`;
-        pipeline.push([
-          'HSET',
-          hashKey,
-          'state',
-          'ACTIVE',
-          'cooldown_until',
-          '0',
-          'consecutive_429s',
-          '0',
-          'consecutive_failures',
-          '0',
-        ]);
-        pipeline.push([
-          'HDEL',
-          hashKey,
-          'canary_token',
-          'last_error_code',
-          'last_error_message',
-        ]);
-      }
-      if (accountId) {
-        pipeline.push(['DEL', `openrouter:account:${accountId}:broken`]);
-      }
-      await this.execPipeline(pipeline);
       this.recordSuccess();
     } catch (err) {
       this.recordFailure(err);
@@ -435,6 +417,16 @@ export class UpstashRedisKeyStore implements IKeyStore {
     if (statusCode !== 402 && statusCode !== 401 && statusCode !== 403) {
       return;
     }
+    this.pendingActiveResets.delete(keyId);
+    const states = await this.memoryFallback.getAllStates();
+    const memState = states.find((s) => s.id === keyId);
+    if (statusCode === 402 && memState?.accountId) {
+      for (const [resetId, resetInfo] of this.pendingActiveResets.entries()) {
+        if (resetInfo.accountId === memState.accountId) {
+          this.pendingActiveResets.delete(resetId);
+        }
+      }
+    }
     if (statusCode === 402) {
       const existingPending = this.pendingPermanentExhaustions.get(keyId);
       if (
@@ -443,8 +435,6 @@ export class UpstashRedisKeyStore implements IKeyStore {
       ) {
         return;
       }
-      const states = await this.memoryFallback.getAllStates();
-      const memState = states.find((s) => s.id === keyId);
       if (
         memState?.status === 'EXHAUSTED' &&
         (memState.lastStatusCode === 401 || memState.lastStatusCode === 403)
@@ -459,19 +449,66 @@ export class UpstashRedisKeyStore implements IKeyStore {
   }
 
   private async flushPendingExhaustionsToRedis(): Promise<void> {
-    if (this.pendingPermanentExhaustions.size === 0) return;
+    if (this.pendingPermanentExhaustions.size === 0 && this.pendingActiveResets.size === 0) {
+      return;
+    }
     if (this.inflightExhaustionFlush) {
       return this.inflightExhaustionFlush;
     }
 
     const runFlush = (async () => {
+      const snapshotResets = new Map(this.pendingActiveResets);
       const snapshot = new Map(this.pendingPermanentExhaustions);
-      if (snapshot.size === 0) return;
+      if (snapshot.size === 0 && snapshotResets.size === 0) return;
 
       const states = await this.memoryFallback.getAllStates();
       const stateMap = new Map(states.map((s) => [s.id, s]));
       const pipeline: any[][] = [];
 
+      // 1. Flush pending operator resets for keys that remain non-EXHAUSTED in L1
+      const clearedAccounts = new Set<string>();
+      for (const [resetKeyId, resetInfo] of snapshotResets.entries()) {
+        for (const targetId of [resetKeyId, ...resetInfo.sibling402Ids]) {
+          const cur = stateMap.get(targetId);
+          if (cur && (cur.status === 'EXHAUSTED' || cur.status === 'DISABLED')) {
+            continue;
+          }
+          const hashKey = `openrouter:key:${targetId}`;
+          pipeline.push([
+            'HSET',
+            hashKey,
+            'state',
+            'ACTIVE',
+            'cooldown_until',
+            '0',
+            'consecutive_429s',
+            '0',
+            'consecutive_failures',
+            '0',
+          ]);
+          pipeline.push([
+            'HDEL',
+            hashKey,
+            'canary_token',
+            'last_error_code',
+            'last_error_message',
+          ]);
+        }
+        if (resetInfo.accountId && !clearedAccounts.has(resetInfo.accountId)) {
+          const stillBroken402 = states.some(
+            (s) =>
+              s.accountId === resetInfo.accountId &&
+              s.status === 'EXHAUSTED' &&
+              s.lastStatusCode === 402
+          );
+          if (!stillBroken402) {
+            clearedAccounts.add(resetInfo.accountId);
+            pipeline.push(['DEL', `openrouter:account:${resetInfo.accountId}:broken`]);
+          }
+        }
+      }
+
+      // 2. Flush authoritative permanent 402/401/403 exhaustions
       for (const [keyId, info] of snapshot.entries()) {
         const st = stateMap.get(keyId);
         if (st && st.status !== 'EXHAUSTED') {
@@ -529,7 +566,12 @@ export class UpstashRedisKeyStore implements IKeyStore {
       }
 
       // Only delete entries whose exact reference was included in this snapshot,
-      // preserving any new permanent revocations/402s queued concurrently mid-flight.
+      // preserving any new resets or permanent revocations/402s queued concurrently mid-flight.
+      for (const [resetKeyId, flushedReset] of snapshotResets.entries()) {
+        if (this.pendingActiveResets.get(resetKeyId) === flushedReset) {
+          this.pendingActiveResets.delete(resetKeyId);
+        }
+      }
       for (const [keyId, flushedInfo] of snapshot.entries()) {
         if (this.pendingPermanentExhaustions.get(keyId) === flushedInfo) {
           this.pendingPermanentExhaustions.delete(keyId);

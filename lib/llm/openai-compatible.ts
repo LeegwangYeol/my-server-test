@@ -172,6 +172,41 @@ export class OpenAICompatibleProvider implements LLMProvider {
       }
     };
 
+    const buildInBandError = (errVal: any): Error => {
+      const errMsg =
+        typeof errVal === "string"
+          ? errVal
+          : errVal?.message || JSON.stringify(errVal);
+      const rawStatus = Number(errVal?.code ?? errVal?.status);
+      const rawType = String(errVal?.type ?? errVal?.code ?? "").toLowerCase();
+      let status = Number.isFinite(rawStatus) && rawStatus >= 400 ? rawStatus : 0;
+      if (!status) {
+        if (rawType.includes("rate_limit")) status = 429;
+        else if (rawType.includes("insufficient_quota") || rawType.includes("billing")) status = 402;
+        else if (rawType.includes("authentication") || rawType.includes("invalid_api_key")) status = 401;
+      }
+      const err = new Error(`[${this.name}] SSE error: ${errMsg}`) as Error & {
+        status?: number;
+        statusCode?: number;
+        code?: string;
+        retryAfterSeconds?: number;
+      };
+      if (status === 429) {
+        err.status = 429;
+        err.statusCode = 429;
+        err.code = "ALL_KEYS_RATE_LIMITED";
+        err.retryAfterSeconds = 5;
+      } else if (status === 402 || status === 401) {
+        err.status = 503;
+        err.statusCode = 503;
+        err.code = "ALL_ACCOUNTS_EXHAUSTED";
+      } else if (status >= 400) {
+        err.status = status;
+        err.statusCode = status;
+      }
+      return err;
+    };
+
     try {
       while (true) {
         if (signal?.aborted) break;
@@ -190,11 +225,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
               try {
                 const json = JSON.parse(payload);
                 if (json?.error) {
-                  const errMsg =
-                    typeof json.error === "string"
-                      ? json.error
-                      : json.error?.message || JSON.stringify(json.error);
-                  inBandErr = new Error(`[${this.name}] SSE error: ${errMsg}`);
+                  inBandErr = buildInBandError(json.error);
                 } else {
                   delta = extractChoiceText(json?.choices?.[0]?.delta?.content);
                 }
@@ -216,11 +247,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
             try {
               const rawJson = JSON.parse(rawNonSseFallback.trim());
               if (rawJson?.error) {
-                const errMsg =
-                  typeof rawJson.error === "string"
-                    ? rawJson.error
-                    : rawJson.error?.message || JSON.stringify(rawJson.error);
-                rawErr = new Error(`[${this.name}] SSE error: ${errMsg}`);
+                rawErr = buildInBandError(rawJson.error);
               } else {
                 rawContent = extractChoiceText(
                   rawJson?.choices?.[0]?.delta?.content ??
@@ -263,11 +290,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
           try {
             const json = JSON.parse(payload);
             if (json?.error) {
-              const errMsg =
-                typeof json.error === "string"
-                  ? json.error
-                  : json.error?.message || JSON.stringify(json.error);
-              inBandErr = new Error(`[${this.name}] SSE error: ${errMsg}`);
+              inBandErr = buildInBandError(json.error);
             } else {
               delta = extractChoiceText(json?.choices?.[0]?.delta?.content);
             }

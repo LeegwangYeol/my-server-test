@@ -132,20 +132,24 @@ async function readBoundedBodyText(
 function inspectRootJsonObject(text: string): {
   rootPropCount: number;
   protoPayloadChars: number;
+  structuralWsChars: number;
   duplicateValues: Map<string, unknown[]>;
 } {
   const firstSlice = new Map<string, [number, number]>();
   const duplicateValues = new Map<string, unknown[]>();
   let rootPropCount = 0;
   let protoPayloadChars = 0;
+  let structuralWsChars = 0;
   const len = text.length;
   let i = 0;
 
   const skipWs = () => {
     while (i < len) {
       const ws = text.charCodeAt(i);
-      if (ws === 32 || ws === 9 || ws === 10 || ws === 13) i++;
-      else break;
+      if (ws === 32 || ws === 9 || ws === 10 || ws === 13) {
+        structuralWsChars++;
+        i++;
+      } else break;
     }
   };
 
@@ -167,7 +171,7 @@ function inspectRootJsonObject(text: string): {
 
   skipWs();
   if (i >= len || text.charCodeAt(i) !== 123) {
-    return { rootPropCount: 0, protoPayloadChars: 0, duplicateValues };
+    return { rootPropCount: 0, protoPayloadChars: 0, structuralWsChars, duplicateValues };
   }
   i++; // enter root '{'
 
@@ -175,7 +179,11 @@ function inspectRootJsonObject(text: string): {
     skipWs();
     if (i >= len) break;
     const ch = text.charCodeAt(i);
-    if (ch === 125) break; // closing root '}'
+    if (ch === 125) {
+      i++;
+      skipWs();
+      break; // closing root '}'
+    }
     if (ch === 44) {
       i++;
       continue;
@@ -198,6 +206,11 @@ function inspectRootJsonObject(text: string): {
       const vc = text.charCodeAt(i);
       if (vc === 34) {
         skipJsonString();
+        continue;
+      }
+      if (vc === 32 || vc === 9 || vc === 10 || vc === 13) {
+        structuralWsChars++;
+        i++;
         continue;
       }
       if (vc === 123 || vc === 91) {
@@ -253,7 +266,7 @@ function inspectRootJsonObject(text: string): {
     }
   }
 
-  return { rootPropCount, protoPayloadChars, duplicateValues };
+  return { rootPropCount, protoPayloadChars, structuralWsChars, duplicateValues };
 }
 
 export const createApp = async (serverless = false) => {
@@ -596,21 +609,22 @@ export const createApp = async (serverless = false) => {
           reqPath === "/v2/widget/create-thread" ||
           reqPath === "/v2/widget/view";
 
-        if (parsed === null) {
-          const nullLimit = reqPath === "/v2/widget/view" ? 2000 : 4000;
-          if (isWidgetPublicRoute && text.length > nullLimit) {
-            return text;
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          const nonObjLimit = reqPath === "/v2/widget/view" ? 2000 : 4000;
+          if (isWidgetPublicRoute && text.length > nonObjLimit) {
+            throw new Error("PAYLOAD_TOO_LARGE");
           }
-          return {};
-        }
-        if (typeof parsed !== "object" || Array.isArray(parsed)) {
+          if (parsed === null) {
+            return {};
+          }
           if (isWidgetPublicRoute) {
             return parsed;
           }
           return {};
         }
+        const protoLimit = reqPath === "/v2/ask" ? 4000 : 2000;
         if (Object.prototype.hasOwnProperty.call(parsed, "__proto__")) {
-          if (reqPath === "/v2/widget/view" || reqPath === "/v2/widget/create-thread") {
+          if (isWidgetPublicRoute) {
             let protoRaw = "";
             try {
               const pv = (parsed as Record<string, unknown>)["__proto__"];
@@ -618,21 +632,20 @@ export const createApp = async (serverless = false) => {
             } catch {
               throw new Error("PAYLOAD_TOO_LARGE");
             }
-            if ("__proto__".length + protoRaw.length > 2000) {
+            if ("__proto__".length + protoRaw.length > protoLimit) {
               throw new Error("PAYLOAD_TOO_LARGE");
             }
           }
           delete (parsed as Record<string, unknown>)["__proto__"];
         }
         if (isWidgetPublicRoute) {
-          const { rootPropCount, protoPayloadChars, duplicateValues } =
+          const { rootPropCount, protoPayloadChars, structuralWsChars, duplicateValues } =
             inspectRootJsonObject(text);
           const maxRootProps = reqPath === "/v2/ask" ? 32 : 12;
           if (
             rootPropCount > maxRootProps ||
-            ((reqPath === "/v2/widget/view" ||
-              reqPath === "/v2/widget/create-thread") &&
-              protoPayloadChars > 2000)
+            protoPayloadChars > protoLimit ||
+            structuralWsChars > 2000
           ) {
             throw new Error("PAYLOAD_TOO_LARGE");
           }
@@ -648,16 +661,14 @@ export const createApp = async (serverless = false) => {
                 dupKey === "constructor" ||
                 dupKey === "prototype"
               ) {
-                if (reqPath === "/v2/widget/view" || reqPath === "/v2/widget/create-thread") {
-                  let rawDanger = "";
-                  try {
-                    rawDanger = JSON.stringify(vals) ?? "";
-                  } catch {
-                    throw new Error("PAYLOAD_TOO_LARGE");
-                  }
-                  if (dupKey.length + rawDanger.length > 2000) {
-                    throw new Error("PAYLOAD_TOO_LARGE");
-                  }
+                let rawDanger = "";
+                try {
+                  rawDanger = JSON.stringify(vals) ?? "";
+                } catch {
+                  throw new Error("PAYLOAD_TOO_LARGE");
+                }
+                if (dupKey.length + rawDanger.length > protoLimit) {
+                  throw new Error("PAYLOAD_TOO_LARGE");
                 }
                 continue;
               }
@@ -689,6 +700,17 @@ export const createApp = async (serverless = false) => {
           reqFormPath === "/v2/widget/create-thread" ||
           reqFormPath === "/v2/widget/view";
         const maxFormPairs = reqFormPath === "/v2/ask" ? 32 : 12;
+        if (isPublicWidgetForm) {
+          let ampersands = 0;
+          for (let idx = 0; idx < text.length; idx++) {
+            if (text.charCodeAt(idx) === 38) {
+              ampersands++;
+              if (ampersands > maxFormPairs) {
+                throw new Error("PAYLOAD_TOO_LARGE");
+              }
+            }
+          }
+        }
         let pairCount = 0;
         let strippedDangerChars = 0;
         const safeObj: Record<string, string | string[]> = {};

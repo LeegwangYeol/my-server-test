@@ -712211,6 +712211,32 @@ var OpenAICompatibleProvider = class {
         if (chunkTimer !== void 0) clearTimeout(chunkTimer);
       }
     };
+    const buildInBandError = (errVal) => {
+      const errMsg = typeof errVal === "string" ? errVal : errVal?.message || JSON.stringify(errVal);
+      const rawStatus = Number(errVal?.code ?? errVal?.status);
+      const rawType = String(errVal?.type ?? errVal?.code ?? "").toLowerCase();
+      let status2 = Number.isFinite(rawStatus) && rawStatus >= 400 ? rawStatus : 0;
+      if (!status2) {
+        if (rawType.includes("rate_limit")) status2 = 429;
+        else if (rawType.includes("insufficient_quota") || rawType.includes("billing")) status2 = 402;
+        else if (rawType.includes("authentication") || rawType.includes("invalid_api_key")) status2 = 401;
+      }
+      const err = new Error(`[${this.name}] SSE error: ${errMsg}`);
+      if (status2 === 429) {
+        err.status = 429;
+        err.statusCode = 429;
+        err.code = "ALL_KEYS_RATE_LIMITED";
+        err.retryAfterSeconds = 5;
+      } else if (status2 === 402 || status2 === 401) {
+        err.status = 503;
+        err.statusCode = 503;
+        err.code = "ALL_ACCOUNTS_EXHAUSTED";
+      } else if (status2 >= 400) {
+        err.status = status2;
+        err.statusCode = status2;
+      }
+      return err;
+    };
     try {
       while (true) {
         if (signal?.aborted) break;
@@ -712229,8 +712255,7 @@ var OpenAICompatibleProvider = class {
               try {
                 const json = JSON.parse(payload);
                 if (json?.error) {
-                  const errMsg = typeof json.error === "string" ? json.error : json.error?.message || JSON.stringify(json.error);
-                  inBandErr = new Error(`[${this.name}] SSE error: ${errMsg}`);
+                  inBandErr = buildInBandError(json.error);
                 } else {
                   delta = extractChoiceText(json?.choices?.[0]?.delta?.content);
                 }
@@ -712251,8 +712276,7 @@ var OpenAICompatibleProvider = class {
             try {
               const rawJson = JSON.parse(rawNonSseFallback.trim());
               if (rawJson?.error) {
-                const errMsg = typeof rawJson.error === "string" ? rawJson.error : rawJson.error?.message || JSON.stringify(rawJson.error);
-                rawErr = new Error(`[${this.name}] SSE error: ${errMsg}`);
+                rawErr = buildInBandError(rawJson.error);
               } else {
                 rawContent = extractChoiceText(
                   rawJson?.choices?.[0]?.delta?.content ?? rawJson?.choices?.[0]?.message?.content
@@ -712291,8 +712315,7 @@ var OpenAICompatibleProvider = class {
           try {
             const json = JSON.parse(payload);
             if (json?.error) {
-              const errMsg = typeof json.error === "string" ? json.error : json.error?.message || JSON.stringify(json.error);
-              inBandErr = new Error(`[${this.name}] SSE error: ${errMsg}`);
+              inBandErr = buildInBandError(json.error);
             } else {
               delta = extractChoiceText(json?.choices?.[0]?.delta?.content);
             }
@@ -718299,6 +718322,7 @@ var BLOCKED_EXACT_HOSTS = /* @__PURE__ */ new Set([
 var BLOCKED_HOST_SUFFIXES = [
   ".localhost",
   ".local",
+  ".localdomain",
   ".internal",
   ".corp",
   ".lan",
@@ -718306,6 +718330,8 @@ var BLOCKED_HOST_SUFFIXES = [
   ".home.arpa",
   ".intranet",
   ".private",
+  ".svc",
+  ".cluster.local",
   ".nip.io",
   ".sslip.io",
   ".xip.io",
@@ -718332,9 +718358,10 @@ function isPrivateOrReservedIpv4(ip) {
   return false;
 }
 function isBlockedRemoteImageHost(rawHost) {
-  const strippedBrackets = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const strippedBrackets = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "");
   const host = strippedBrackets.replace(/\.+$/, "");
   if (!host || host.includes("..")) return true;
+  if (!host.includes(".") && !host.includes(":")) return true;
   if (BLOCKED_EXACT_HOSTS.has(host)) return true;
   if (BLOCKED_HOST_SUFFIXES.some((sfx) => host.endsWith(sfx))) {
     return true;
@@ -719181,13 +719208,16 @@ function inspectRootJsonObject(text) {
   const duplicateValues = /* @__PURE__ */ new Map();
   let rootPropCount = 0;
   let protoPayloadChars = 0;
+  let structuralWsChars = 0;
   const len = text.length;
   let i = 0;
   const skipWs = () => {
     while (i < len) {
       const ws = text.charCodeAt(i);
-      if (ws === 32 || ws === 9 || ws === 10 || ws === 13) i++;
-      else break;
+      if (ws === 32 || ws === 9 || ws === 10 || ws === 13) {
+        structuralWsChars++;
+        i++;
+      } else break;
     }
   };
   const skipJsonString = () => {
@@ -719207,14 +719237,18 @@ function inspectRootJsonObject(text) {
   };
   skipWs();
   if (i >= len || text.charCodeAt(i) !== 123) {
-    return { rootPropCount: 0, protoPayloadChars: 0, duplicateValues };
+    return { rootPropCount: 0, protoPayloadChars: 0, structuralWsChars, duplicateValues };
   }
   i++;
   while (i < len) {
     skipWs();
     if (i >= len) break;
     const ch = text.charCodeAt(i);
-    if (ch === 125) break;
+    if (ch === 125) {
+      i++;
+      skipWs();
+      break;
+    }
     if (ch === 44) {
       i++;
       continue;
@@ -719234,6 +719268,11 @@ function inspectRootJsonObject(text) {
       const vc = text.charCodeAt(i);
       if (vc === 34) {
         skipJsonString();
+        continue;
+      }
+      if (vc === 32 || vc === 9 || vc === 10 || vc === 13) {
+        structuralWsChars++;
+        i++;
         continue;
       }
       if (vc === 123 || vc === 91) {
@@ -719281,7 +719320,7 @@ function inspectRootJsonObject(text) {
       }
     }
   }
-  return { rootPropCount, protoPayloadChars, duplicateValues };
+  return { rootPropCount, protoPayloadChars, structuralWsChars, duplicateValues };
 }
 var createApp = async (serverless = false) => {
   const app = new Elysia({
@@ -719557,21 +719596,22 @@ var createApp = async (serverless = false) => {
         reqPath = "/";
       }
       const isWidgetPublicRoute = reqPath === "/v2/ask" || reqPath === "/v2/widget/create-thread" || reqPath === "/v2/widget/view";
-      if (parsed === null) {
-        const nullLimit = reqPath === "/v2/widget/view" ? 2e3 : 4e3;
-        if (isWidgetPublicRoute && text.length > nullLimit) {
-          return text;
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        const nonObjLimit = reqPath === "/v2/widget/view" ? 2e3 : 4e3;
+        if (isWidgetPublicRoute && text.length > nonObjLimit) {
+          throw new Error("PAYLOAD_TOO_LARGE");
         }
-        return {};
-      }
-      if (typeof parsed !== "object" || Array.isArray(parsed)) {
+        if (parsed === null) {
+          return {};
+        }
         if (isWidgetPublicRoute) {
           return parsed;
         }
         return {};
       }
+      const protoLimit = reqPath === "/v2/ask" ? 4e3 : 2e3;
       if (Object.prototype.hasOwnProperty.call(parsed, "__proto__")) {
-        if (reqPath === "/v2/widget/view" || reqPath === "/v2/widget/create-thread") {
+        if (isWidgetPublicRoute) {
           let protoRaw = "";
           try {
             const pv = parsed["__proto__"];
@@ -719579,16 +719619,16 @@ var createApp = async (serverless = false) => {
           } catch {
             throw new Error("PAYLOAD_TOO_LARGE");
           }
-          if ("__proto__".length + protoRaw.length > 2e3) {
+          if ("__proto__".length + protoRaw.length > protoLimit) {
             throw new Error("PAYLOAD_TOO_LARGE");
           }
         }
         delete parsed["__proto__"];
       }
       if (isWidgetPublicRoute) {
-        const { rootPropCount, protoPayloadChars, duplicateValues } = inspectRootJsonObject(text);
+        const { rootPropCount, protoPayloadChars, structuralWsChars, duplicateValues } = inspectRootJsonObject(text);
         const maxRootProps = reqPath === "/v2/ask" ? 32 : 12;
-        if (rootPropCount > maxRootProps || (reqPath === "/v2/widget/view" || reqPath === "/v2/widget/create-thread") && protoPayloadChars > 2e3) {
+        if (rootPropCount > maxRootProps || protoPayloadChars > protoLimit || structuralWsChars > 2e3) {
           throw new Error("PAYLOAD_TOO_LARGE");
         }
         if (duplicateValues.size > 0) {
@@ -719599,16 +719639,14 @@ var createApp = async (serverless = false) => {
           const rec = parsed;
           for (const [dupKey, vals] of duplicateValues.entries()) {
             if (dupKey === "__proto__" || dupKey === "constructor" || dupKey === "prototype") {
-              if (reqPath === "/v2/widget/view" || reqPath === "/v2/widget/create-thread") {
-                let rawDanger = "";
-                try {
-                  rawDanger = JSON.stringify(vals) ?? "";
-                } catch {
-                  throw new Error("PAYLOAD_TOO_LARGE");
-                }
-                if (dupKey.length + rawDanger.length > 2e3) {
-                  throw new Error("PAYLOAD_TOO_LARGE");
-                }
+              let rawDanger = "";
+              try {
+                rawDanger = JSON.stringify(vals) ?? "";
+              } catch {
+                throw new Error("PAYLOAD_TOO_LARGE");
+              }
+              if (dupKey.length + rawDanger.length > protoLimit) {
+                throw new Error("PAYLOAD_TOO_LARGE");
               }
               continue;
             }
@@ -719635,6 +719673,17 @@ var createApp = async (serverless = false) => {
       }
       const isPublicWidgetForm = reqFormPath === "/v2/ask" || reqFormPath === "/v2/widget/create-thread" || reqFormPath === "/v2/widget/view";
       const maxFormPairs = reqFormPath === "/v2/ask" ? 32 : 12;
+      if (isPublicWidgetForm) {
+        let ampersands = 0;
+        for (let idx = 0; idx < text.length; idx++) {
+          if (text.charCodeAt(idx) === 38) {
+            ampersands++;
+            if (ampersands > maxFormPairs) {
+              throw new Error("PAYLOAD_TOO_LARGE");
+            }
+          }
+        }
+      }
       let pairCount = 0;
       let strippedDangerChars = 0;
       const safeObj = {};

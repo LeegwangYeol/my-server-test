@@ -1840,6 +1840,159 @@ describe("Adversarial Security Test Suite (Requirement R2)", () => {
         );
         expect(resFormAskProtoBomb.status).toBe(413);
       });
+
+      test("2026-11-25 Hardening: flushes breaker-open resetKeyToActive to Redis preventing split-brain 429 deadlocks, blocks /v2/ask JSON __proto__ & structural-ws / padded-primitive / ampersand-flood 413 bombs, and blocks intranet/k8s/private-IP icon & image SSRF", async () => {
+        const { MemoryKeyStore } = await import("../lib/llm/key-manager/stores/memory");
+        const { UpstashRedisKeyStore } = await import(
+          "../lib/llm/key-manager/stores/upstash-redis"
+        );
+        const { isBlockedRemoteImageHost } = await import(
+          "../src/endpoints/v2/llm-endpoints"
+        );
+        const { isValidWidgetIconUrl } = await import("../lib/url-guard");
+
+        // 1. UpstashRedisKeyStore breaker-open resetKeyToActive queues pendingActiveResets & flushes to Redis on recovery (preventing EXHAUSTED/ACTIVE split-brain)
+        const origFetch = globalThis.fetch;
+        try {
+          let redisHealthy = false;
+          const flushedPipelines: any[][][] = [];
+          globalThis.fetch = (async (input: any, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.url;
+            if (url.startsWith("https://mock-upstash-20261125.local")) {
+              if (!redisHealthy) {
+                return new Response("Service Unavailable", { status: 503 });
+              }
+              if (url.endsWith("/pipeline")) {
+                const cmds = JSON.parse(String(init?.body ?? "[]"));
+                flushedPipelines.push(cmds);
+                return new Response(
+                  JSON.stringify(cmds.map(() => ({ result: "OK" }))),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              if (url.endsWith("/eval")) {
+                return new Response(
+                  JSON.stringify({ result: ["u-wal-1", "u-wal-1:1000:nonce"] }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+            }
+            return origFetch(input, init);
+          }) as any;
+
+          const mem = new MemoryKeyStore();
+          const upstash = new UpstashRedisKeyStore(
+            "https://mock-upstash-20261125.local",
+            "tok",
+            { timeoutMs: 50, breakerDurationMs: 60_000, memoryFallback: mem },
+          );
+          await upstash.syncKeys([
+            { id: "u-wal-1", apiKey: "sk-1", accountId: "acc-split", tier: 0, weight: 10, maxConcurrency: 5 },
+            { id: "u-sib-2", apiKey: "sk-2", accountId: "acc-split", tier: 0, weight: 10, maxConcurrency: 5 },
+            { id: "u-rev-3", apiKey: "sk-3", accountId: "acc-split", tier: 0, weight: 10, maxConcurrency: 5 },
+          ]);
+          // Trip breaker open while recording 401 on u-rev-3 and 402 on u-wal-1
+          await upstash.releaseKey("u-rev-3", "lt-r", 401, Infinity, "Revoked");
+          await upstash.releaseKey("u-wal-1", "lt-w", 402, Infinity, "No credits");
+          // Operator tops up wallet while breaker is OPEN
+          await upstash.resetKeyToActive("u-wal-1");
+          expect(((upstash as any).pendingActiveResets as Map<string, any>).has("u-wal-1")).toBe(true);
+
+          // Simulate Redis recovery & breaker expiry: next reserveKey flushes BOTH reset (u-wal-1, u-sib-2, DEL broken) AND 401 (u-rev-3)
+          redisHealthy = true;
+          (upstash as any).storageBreakerOpenUntil = 0;
+          const reserved = await upstash.reserveKey();
+          expect(reserved?.keyId).toBe("u-wal-1");
+          expect(((upstash as any).pendingActiveResets as Map<string, any>).size).toBe(0);
+          expect(((upstash as any).pendingPermanentExhaustions as Map<string, any>).size).toBe(0);
+
+          const flatCmds = flushedPipelines.flat();
+          expect(
+            flatCmds.some(
+              (c) => c[0] === "HSET" && c[1] === "openrouter:key:u-wal-1" && c[3] === "ACTIVE",
+            ),
+          ).toBe(true);
+          expect(
+            flatCmds.some(
+              (c) => c[0] === "HSET" && c[1] === "openrouter:key:u-sib-2" && c[3] === "ACTIVE",
+            ),
+          ).toBe(true);
+          expect(
+            flatCmds.some(
+              (c) => c[0] === "DEL" && c[1] === "openrouter:account:acc-split:broken",
+            ),
+          ).toBe(true);
+          expect(
+            flatCmds.some(
+              (c) =>
+                c[0] === "HSET" &&
+                c[1] === "openrouter:key:u-rev-3" &&
+                c[3] === "EXHAUSTED" &&
+                c[5] === "401",
+            ),
+          ).toBe(true);
+        } finally {
+          globalThis.fetch = origFetch;
+        }
+
+        // 2. /v2/ask JSON __proto__ & constructor bombs (>4,000 chars), padded JSON non-object roots, structural whitespace bombs, and form '&' floods -> HTTP 413
+        const resAskJsonProtoBomb = await postJson(
+          app,
+          "/v2/ask",
+          `{"widgetId":"${VALID_WIDGET_ID}","message":"hi","__proto__":"${"P".repeat(4500)}"}`,
+        );
+        expect(resAskJsonProtoBomb.status).toBe(413);
+
+        const resAskJsonCtorBomb = await postJson(
+          app,
+          "/v2/ask",
+          `{"widgetId":"${VALID_WIDGET_ID}","message":"hi","\\u005f\\u005fproto\\u005f\\u005f":"${"P".repeat(2200)}","constructor":"${"C".repeat(2200)}"}`,
+        );
+        expect(resAskJsonCtorBomb.status).toBe(413);
+
+        const resPaddedTrueAsk = await postJson(app, "/v2/ask", `${" ".repeat(4500)}true`);
+        expect(resPaddedTrueAsk.status).toBe(413);
+
+        const resPaddedBoolView = await postJson(app, "/v2/widget/view", `${" ".repeat(2500)}false`);
+        expect(resPaddedBoolView.status).toBe(413);
+
+        const resWsObjView = await postJson(
+          app,
+          "/v2/widget/view",
+          `${" ".repeat(2500)}{"widgetId":"${VALID_WIDGET_ID}"}`,
+        );
+        expect(resWsObjView.status).toBe(413);
+
+        const resAmpFloodAsk = await app.handle(
+          new Request("http://localhost/v2/ask", {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: `${"&".repeat(5000)}widgetId=${VALID_WIDGET_ID}&message=hi`,
+          }),
+        );
+        expect(resAmpFloodAsk.status).toBe(413);
+
+        const resAmpFloodView = await app.handle(
+          new Request("http://localhost/v2/widget/view", {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: `${"&".repeat(500)}widgetId=${VALID_WIDGET_ID}`,
+          }),
+        );
+        expect(resAmpFloodView.status).toBe(413);
+
+        // 3. Single-label intranet/k8s hosts & private/rebinding icon_url / remote image SSRF blocked
+        expect(isBlockedRemoteImageHost("intranet")).toBe(true);
+        expect(isBlockedRemoteImageHost("jenkins.")).toBe(true);
+        expect(isBlockedRemoteImageHost("api.default.svc.cluster.local")).toBe(true);
+        expect(isBlockedRemoteImageHost("cdn.example.com")).toBe(false);
+
+        expect(isValidWidgetIconUrl("http://127.0.0.1:8080/icon.png")).toBe(false);
+        expect(isValidWidgetIconUrl("http://169.254.169.254/latest/meta-data/")).toBe(false);
+        expect(isValidWidgetIconUrl("https://intranet/icon.png")).toBe(false);
+        expect(isValidWidgetIconUrl("https://127.0.0.1.nip.io/icon.png")).toBe(false);
+        expect(isValidWidgetIconUrl("https://cdn.tokki.app/icons/bot.webp")).toBe(true);
+      });
     });
   });
 });

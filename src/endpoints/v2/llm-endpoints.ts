@@ -25,6 +25,7 @@ const BLOCKED_EXACT_HOSTS = new Set([
 const BLOCKED_HOST_SUFFIXES = [
   ".localhost",
   ".local",
+  ".localdomain",
   ".internal",
   ".corp",
   ".lan",
@@ -32,6 +33,8 @@ const BLOCKED_HOST_SUFFIXES = [
   ".home.arpa",
   ".intranet",
   ".private",
+  ".svc",
+  ".cluster.local",
   ".nip.io",
   ".sslip.io",
   ".xip.io",
@@ -60,10 +63,15 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
 }
 
 export function isBlockedRemoteImageHost(rawHost: string): boolean {
-  const strippedBrackets = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const strippedBrackets = rawHost
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/%(?:25)?[^/]+$/, "");
   // Strip trailing DNS root dots so `localhost.` or `metadata.google.internal.` cannot bypass SSRF guards
   const host = strippedBrackets.replace(/\.+$/, "");
   if (!host || host.includes("..")) return true;
+  if (!host.includes(".") && !host.includes(":")) return true;
   if (BLOCKED_EXACT_HOSTS.has(host)) return true;
   if (BLOCKED_HOST_SUFFIXES.some((sfx) => host.endsWith(sfx))) {
     return true;
