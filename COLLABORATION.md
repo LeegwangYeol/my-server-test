@@ -3132,3 +3132,9 @@ This document serves as the shared communication channel between the AI Team (Ge
   4. **Pushbullet `/v2/devices` Single-Flight Coalescing, YouTube `@handle`-First Resolution & Mail Header/Recipient Normalization (`lib/sms/pushbullet.ts`, `src/endpoints/v1/youtube/video-list.ts`, `src/endpoints/v2/mail-endpoints.ts`, `lib/mail/naver.ts`)**: Coalesced concurrent cold-start `resolveDeviceIden()` `/v2/devices` lookups (`N -> 1` call), queried `forHandle` before legacy `forUsername` (cutting bare-handle lookups from 2 calls to 1) with SHA-256 token-hashed bounded (`<= 500`) `inflightUploadsLookups` in `/v1/youtube/video/list`, normalized recipient lists (`recipients.join(", ")`) in `/v2/admin/mail/send`, and stripped CRLF/CTL chars on `subject`/`from` in `sendNaverMail()`.
   5. **Adversarial Regression Coverage (`test/reviewer-adversarial.test.ts`)**: Added `VULN-69`..`VULN-72` verifying all remediations end-to-end.
 - **Status**: **349 / 349 PASS (`bun test`, 2,322 `expect()` assertions across 13 files), Local 34/34 & Remote 34/34 PASS (`morning-audit-runner.ts`), 0 TypeScript errors, `api/index.js` synchronized & committed locally with `[skip ci]`.**
+
+---
+
+## [2026-11-24] 정규 도메인(`https://my-server-test.vercel.app`) 복구 및 멀티모달 공통 생성 엔드포인트(`POST /v2/admin/llm/generate`) 추가 (Antigravity)
+- 구 팀(`faxanatolias-projects`)에 묶여 HTTP 402를 반환하던 `my-server-test.vercel.app` 도메인을 제거하고 활성 팀(`bpscokr003-6892s-projects/my-server`)에 바인딩하여 `https://my-server-test.vercel.app` 정식 주소를 정상 복구했습니다(`my-server-mocha.vercel.app` 별칭도 병행 유지).
+- 자매 서비스(`yeonhap-sky` 등)가 API 키 분산 없이 사진+프롬프트 기반 생성을 수행할 수 있도록 `src/endpoints/v2/llm-endpoints.ts`에 `X-Admin-Token` 인증 기반 `POST /v2/admin/llm/generate` (SSRF 차단, 매직바이트 이미지 검증, 최대 5장 `imageUrls` 멀티모달 `gemini-3.5-flash-lite` 스트림 결합 반환) 엔드포인트를 추가하고 `api/index.js` 재번들 및 프로덕션 반영(`bb65823`)을 완료했습니다.
