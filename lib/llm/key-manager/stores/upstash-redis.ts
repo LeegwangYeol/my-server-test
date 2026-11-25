@@ -46,6 +46,10 @@ export class UpstashRedisKeyStore implements IKeyStore {
   private redisConsecutiveFailures = 0;
   private storageBreakerOpenUntil = 0;
   private inflightExhaustionFlush: Promise<void> | null = null;
+  private inflightSyncFlush: Promise<void> | null = null;
+  private lastConfiguredKeys: KeyConfig[] = [];
+  private pendingSyncKeys: KeyConfig[] | null = null;
+  private readonly lastRedisAccountByKey = new Map<string, string | undefined>();
   /**
    * Permanent 402/401/403 exhaustions observed while Redis was unreachable / breaker-open,
    * flushed back to Redis upon recovery so bankrupt keys are never resurrected.
@@ -101,13 +105,13 @@ export class UpstashRedisKeyStore implements IKeyStore {
 
   /**
    * Idempotent initialization: seeds keys, hashes, and account groups in Redis.
+   * Preserves `pendingSyncKeys` if Redis is unreachable or breaker-open so the next
+   * healthy `reserveKey()` reconciles `openrouter:keys:list` instead of deadlocking on 429.
    */
   public async syncKeys(keys: KeyConfig[]): Promise<void> {
-    const prevStates = await this.memoryFallback.getAllStates();
-    const prevAccountByKey = new Map<string, string | undefined>(
-      prevStates.map((s) => [s.id, s.accountId])
-    );
-    const nextIds = new Set(keys.map((k) => k.id));
+    const clonedKeys = keys.map((k) => ({ ...k }));
+    this.lastConfiguredKeys = clonedKeys;
+    this.pendingSyncKeys = clonedKeys;
 
     await this.memoryFallback.syncKeys(keys);
 
@@ -116,44 +120,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
     }
 
     try {
-      const pipeline: any[] = [['DEL', 'openrouter:keys:list']];
-      const keyIds = keys.map((k) => k.id);
-      if (keyIds.length > 0) {
-        pipeline.push(['SADD', 'openrouter:keys:list', ...keyIds]);
-      }
-
-      for (const [prevId, prevAcc] of prevAccountByKey.entries()) {
-        if (prevAcc && !nextIds.has(prevId)) {
-          pipeline.push(['SREM', `openrouter:account:${prevAcc}:keys`, prevId]);
-        }
-      }
-
-      for (const k of keys) {
-        const prevAcc = prevAccountByKey.get(k.id);
-        if (prevAcc && prevAcc !== k.accountId) {
-          pipeline.push(['SREM', `openrouter:account:${prevAcc}:keys`, k.id]);
-        }
-        const hashKey = `openrouter:key:${k.id}`;
-        pipeline.push([
-          'HSET',
-          hashKey,
-          'tier',
-          k.tier.toString(),
-          'weight',
-          k.weight.toString(),
-          'max_concurrency',
-          k.maxConcurrency.toString(),
-          'account_id',
-          k.accountId || '',
-        ]);
-        pipeline.push(['HSETNX', hashKey, 'state', 'ACTIVE']);
-        pipeline.push(['HSETNX', hashKey, 'total_requests', '0']);
-        if (k.accountId) {
-          pipeline.push(['SADD', `openrouter:account:${k.accountId}:keys`, k.id]);
-        }
-      }
-
-      await this.execPipeline(pipeline);
+      await this.flushPendingSyncToRedis();
       this.recordSuccess();
     } catch (err: any) {
       this.recordFailure(err);
@@ -181,15 +148,35 @@ export class UpstashRedisKeyStore implements IKeyStore {
     }
 
     try {
+      if (this.pendingSyncKeys !== null) {
+        await this.flushPendingSyncToRedis();
+      }
       await this.flushPendingExhaustionsToRedis();
 
       // Client nonce for cryptographic entropy
       const clientNonce = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : '';
-      const result = await this.evalLua(
+      let result = await this.evalLua(
         RESERVE_KEY_LUA,
         ['openrouter:keys:list'],
         [this.defaultMaxConcurrency, 45_000, excludeKeyIds.join(','), clientNonce]
       );
+
+      // Self-heal if Redis evicted/flushed `openrouter:keys:list` while this container remained warm
+      if (
+        (!result || !result[0]) &&
+        result?.[1] === 'ERR_NO_KEYS_CONFIGURED' &&
+        this.lastConfiguredKeys.length > 0
+      ) {
+        this.pendingSyncKeys = this.lastConfiguredKeys;
+        await this.flushPendingSyncToRedis();
+        await this.reconcileL1StatesToRedis();
+        await this.flushPendingExhaustionsToRedis();
+        result = await this.evalLua(
+          RESERVE_KEY_LUA,
+          ['openrouter:keys:list'],
+          [this.defaultMaxConcurrency, 45_000, excludeKeyIds.join(','), clientNonce]
+        );
+      }
 
       this.recordSuccess();
 
@@ -408,6 +395,115 @@ export class UpstashRedisKeyStore implements IKeyStore {
   }
 
   // --- Internal Fail-Open Circuit Breaker & HTTP Transport ---
+
+  private async reconcileL1StatesToRedis(): Promise<void> {
+    const states = await this.memoryFallback.getAllStates();
+    const pipeline: any[][] = [];
+    const brokenAccounts = new Set<string>();
+    for (const st of states) {
+      if (st.status === 'EXHAUSTED') {
+        pipeline.push([
+          'HSET',
+          `openrouter:key:${st.id}`,
+          'state',
+          'EXHAUSTED',
+          'last_error_code',
+          String(st.lastStatusCode ?? 402),
+          'last_error_message',
+          (st.lastErrorMessage ?? 'Exhausted').slice(0, 200),
+        ]);
+        if (st.lastStatusCode === 402 && st.accountId && !brokenAccounts.has(st.accountId)) {
+          brokenAccounts.add(st.accountId);
+          pipeline.push(['SET', `openrouter:account:${st.accountId}:broken`, '1', 'EX', '86400']);
+        }
+      } else if (
+        (st.status === 'RATE_LIMITED' || st.status === 'TRANSIENT_BACKOFF') &&
+        Number.isFinite(st.cooldownUntil) &&
+        st.cooldownUntil > Date.now()
+      ) {
+        pipeline.push([
+          'HSET',
+          `openrouter:key:${st.id}`,
+          'state',
+          st.status,
+          'cooldown_until',
+          String(Math.floor(st.cooldownUntil)),
+        ]);
+      }
+    }
+    if (pipeline.length > 0) {
+      await this.execPipeline(pipeline);
+    }
+  }
+
+  private async flushPendingSyncToRedis(): Promise<void> {
+    if (this.pendingSyncKeys === null) {
+      return;
+    }
+    if (this.inflightSyncFlush) {
+      return this.inflightSyncFlush;
+    }
+
+    const runSync = (async () => {
+      const targetKeys = this.pendingSyncKeys;
+      if (targetKeys === null) return;
+
+      const nextIds = new Set(targetKeys.map((k) => k.id));
+      const pipeline: any[] = [['DEL', 'openrouter:keys:list']];
+      const keyIds = targetKeys.map((k) => k.id);
+      if (keyIds.length > 0) {
+        pipeline.push(['SADD', 'openrouter:keys:list', ...keyIds]);
+      }
+
+      for (const [prevId, prevAcc] of this.lastRedisAccountByKey.entries()) {
+        if (prevAcc && !nextIds.has(prevId)) {
+          pipeline.push(['SREM', `openrouter:account:${prevAcc}:keys`, prevId]);
+        }
+      }
+
+      for (const k of targetKeys) {
+        const prevAcc = this.lastRedisAccountByKey.get(k.id);
+        if (prevAcc && prevAcc !== k.accountId) {
+          pipeline.push(['SREM', `openrouter:account:${prevAcc}:keys`, k.id]);
+        }
+        const hashKey = `openrouter:key:${k.id}`;
+        pipeline.push([
+          'HSET',
+          hashKey,
+          'tier',
+          k.tier.toString(),
+          'weight',
+          k.weight.toString(),
+          'max_concurrency',
+          k.maxConcurrency.toString(),
+          'account_id',
+          k.accountId || '',
+        ]);
+        pipeline.push(['HSETNX', hashKey, 'state', 'ACTIVE']);
+        pipeline.push(['HSETNX', hashKey, 'total_requests', '0']);
+        if (k.accountId) {
+          pipeline.push(['SADD', `openrouter:account:${k.accountId}:keys`, k.id]);
+        }
+      }
+
+      await this.execPipeline(pipeline);
+
+      this.lastRedisAccountByKey.clear();
+      for (const k of targetKeys) {
+        this.lastRedisAccountByKey.set(k.id, k.accountId);
+      }
+      if (this.pendingSyncKeys === targetKeys) {
+        this.pendingSyncKeys = null;
+      }
+    })().finally(() => {
+      if (this.inflightSyncFlush === runSync) {
+        this.inflightSyncFlush = null;
+      }
+    });
+
+    this.inflightSyncFlush = runSync;
+    return runSync;
+  }
 
   private async queuePermanentExhaustionIfNeeded(
     keyId: string,

@@ -702225,8 +702225,9 @@ async function executeYoutubeWithRetry(action, maxRetries = 2, only429 = false) 
 function handleYoutubeError(label, error, set, fallbackMessage) {
   const status2 = extractYoutubeStatusCode(error);
   const rawMsg = typeof error?.message === "string" && error.message.trim() ? error.message.trim() : fallbackMessage;
+  const sanitizedMsg = rawMsg.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]+/g, "[REDACTED]").replace(/([?&]access_token=)[^&\s"']+/gi, "$1[REDACTED]").trim().slice(0, 500) || fallbackMessage;
   console.error(
-    `[YouTube:${label}] status=${status2 ?? "ERR"} message=${rawMsg.slice(0, 300)}`
+    `[YouTube:${label}] status=${status2 ?? "ERR"} message=${sanitizedMsg.slice(0, 300)}`
   );
   if (status2 === 429) {
     set.status = 429;
@@ -702236,13 +702237,13 @@ function handleYoutubeError(label, error, set, fallbackMessage) {
     set.headers["retry-after"] = String(retrySec);
     return {
       success: false,
-      message: rawMsg
+      message: sanitizedMsg
     };
   }
   set.status = 400;
   return {
     success: false,
-    message: rawMsg
+    message: sanitizedMsg
   };
 }
 
@@ -714233,6 +714234,10 @@ var UpstashRedisKeyStore = class {
     this.redisConsecutiveFailures = 0;
     this.storageBreakerOpenUntil = 0;
     this.inflightExhaustionFlush = null;
+    this.inflightSyncFlush = null;
+    this.lastConfiguredKeys = [];
+    this.pendingSyncKeys = null;
+    this.lastRedisAccountByKey = /* @__PURE__ */ new Map();
     /**
      * Permanent 402/401/403 exhaustions observed while Redis was unreachable / breaker-open,
      * flushed back to Redis upon recovery so bankrupt keys are never resurrected.
@@ -714263,53 +714268,19 @@ var UpstashRedisKeyStore = class {
   }
   /**
    * Idempotent initialization: seeds keys, hashes, and account groups in Redis.
+   * Preserves `pendingSyncKeys` if Redis is unreachable or breaker-open so the next
+   * healthy `reserveKey()` reconciles `openrouter:keys:list` instead of deadlocking on 429.
    */
   async syncKeys(keys) {
-    const prevStates = await this.memoryFallback.getAllStates();
-    const prevAccountByKey = new Map(
-      prevStates.map((s) => [s.id, s.accountId])
-    );
-    const nextIds = new Set(keys.map((k) => k.id));
+    const clonedKeys = keys.map((k) => ({ ...k }));
+    this.lastConfiguredKeys = clonedKeys;
+    this.pendingSyncKeys = clonedKeys;
     await this.memoryFallback.syncKeys(keys);
     if (this.isStorageBreakerOpen()) {
       return;
     }
     try {
-      const pipeline = [["DEL", "openrouter:keys:list"]];
-      const keyIds = keys.map((k) => k.id);
-      if (keyIds.length > 0) {
-        pipeline.push(["SADD", "openrouter:keys:list", ...keyIds]);
-      }
-      for (const [prevId, prevAcc] of prevAccountByKey.entries()) {
-        if (prevAcc && !nextIds.has(prevId)) {
-          pipeline.push(["SREM", `openrouter:account:${prevAcc}:keys`, prevId]);
-        }
-      }
-      for (const k of keys) {
-        const prevAcc = prevAccountByKey.get(k.id);
-        if (prevAcc && prevAcc !== k.accountId) {
-          pipeline.push(["SREM", `openrouter:account:${prevAcc}:keys`, k.id]);
-        }
-        const hashKey = `openrouter:key:${k.id}`;
-        pipeline.push([
-          "HSET",
-          hashKey,
-          "tier",
-          k.tier.toString(),
-          "weight",
-          k.weight.toString(),
-          "max_concurrency",
-          k.maxConcurrency.toString(),
-          "account_id",
-          k.accountId || ""
-        ]);
-        pipeline.push(["HSETNX", hashKey, "state", "ACTIVE"]);
-        pipeline.push(["HSETNX", hashKey, "total_requests", "0"]);
-        if (k.accountId) {
-          pipeline.push(["SADD", `openrouter:account:${k.accountId}:keys`, k.id]);
-        }
-      }
-      await this.execPipeline(pipeline);
+      await this.flushPendingSyncToRedis();
       this.recordSuccess();
     } catch (err) {
       this.recordFailure(err);
@@ -714331,13 +714302,27 @@ var UpstashRedisKeyStore = class {
       return this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
     }
     try {
+      if (this.pendingSyncKeys !== null) {
+        await this.flushPendingSyncToRedis();
+      }
       await this.flushPendingExhaustionsToRedis();
       const clientNonce = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : "";
-      const result = await this.evalLua(
+      let result = await this.evalLua(
         RESERVE_KEY_LUA,
         ["openrouter:keys:list"],
         [this.defaultMaxConcurrency, 45e3, excludeKeyIds.join(","), clientNonce]
       );
+      if ((!result || !result[0]) && result?.[1] === "ERR_NO_KEYS_CONFIGURED" && this.lastConfiguredKeys.length > 0) {
+        this.pendingSyncKeys = this.lastConfiguredKeys;
+        await this.flushPendingSyncToRedis();
+        await this.reconcileL1StatesToRedis();
+        await this.flushPendingExhaustionsToRedis();
+        result = await this.evalLua(
+          RESERVE_KEY_LUA,
+          ["openrouter:keys:list"],
+          [this.defaultMaxConcurrency, 45e3, excludeKeyIds.join(","), clientNonce]
+        );
+      }
       this.recordSuccess();
       if (!result || !result[0]) {
         return null;
@@ -714510,6 +714495,102 @@ var UpstashRedisKeyStore = class {
     }
   }
   // --- Internal Fail-Open Circuit Breaker & HTTP Transport ---
+  async reconcileL1StatesToRedis() {
+    const states = await this.memoryFallback.getAllStates();
+    const pipeline = [];
+    const brokenAccounts = /* @__PURE__ */ new Set();
+    for (const st of states) {
+      if (st.status === "EXHAUSTED") {
+        pipeline.push([
+          "HSET",
+          `openrouter:key:${st.id}`,
+          "state",
+          "EXHAUSTED",
+          "last_error_code",
+          String(st.lastStatusCode ?? 402),
+          "last_error_message",
+          (st.lastErrorMessage ?? "Exhausted").slice(0, 200)
+        ]);
+        if (st.lastStatusCode === 402 && st.accountId && !brokenAccounts.has(st.accountId)) {
+          brokenAccounts.add(st.accountId);
+          pipeline.push(["SET", `openrouter:account:${st.accountId}:broken`, "1", "EX", "86400"]);
+        }
+      } else if ((st.status === "RATE_LIMITED" || st.status === "TRANSIENT_BACKOFF") && Number.isFinite(st.cooldownUntil) && st.cooldownUntil > Date.now()) {
+        pipeline.push([
+          "HSET",
+          `openrouter:key:${st.id}`,
+          "state",
+          st.status,
+          "cooldown_until",
+          String(Math.floor(st.cooldownUntil))
+        ]);
+      }
+    }
+    if (pipeline.length > 0) {
+      await this.execPipeline(pipeline);
+    }
+  }
+  async flushPendingSyncToRedis() {
+    if (this.pendingSyncKeys === null) {
+      return;
+    }
+    if (this.inflightSyncFlush) {
+      return this.inflightSyncFlush;
+    }
+    const runSync = (async () => {
+      const targetKeys = this.pendingSyncKeys;
+      if (targetKeys === null) return;
+      const nextIds = new Set(targetKeys.map((k) => k.id));
+      const pipeline = [["DEL", "openrouter:keys:list"]];
+      const keyIds = targetKeys.map((k) => k.id);
+      if (keyIds.length > 0) {
+        pipeline.push(["SADD", "openrouter:keys:list", ...keyIds]);
+      }
+      for (const [prevId, prevAcc] of this.lastRedisAccountByKey.entries()) {
+        if (prevAcc && !nextIds.has(prevId)) {
+          pipeline.push(["SREM", `openrouter:account:${prevAcc}:keys`, prevId]);
+        }
+      }
+      for (const k of targetKeys) {
+        const prevAcc = this.lastRedisAccountByKey.get(k.id);
+        if (prevAcc && prevAcc !== k.accountId) {
+          pipeline.push(["SREM", `openrouter:account:${prevAcc}:keys`, k.id]);
+        }
+        const hashKey = `openrouter:key:${k.id}`;
+        pipeline.push([
+          "HSET",
+          hashKey,
+          "tier",
+          k.tier.toString(),
+          "weight",
+          k.weight.toString(),
+          "max_concurrency",
+          k.maxConcurrency.toString(),
+          "account_id",
+          k.accountId || ""
+        ]);
+        pipeline.push(["HSETNX", hashKey, "state", "ACTIVE"]);
+        pipeline.push(["HSETNX", hashKey, "total_requests", "0"]);
+        if (k.accountId) {
+          pipeline.push(["SADD", `openrouter:account:${k.accountId}:keys`, k.id]);
+        }
+      }
+      await this.execPipeline(pipeline);
+      this.lastRedisAccountByKey.clear();
+      for (const k of targetKeys) {
+        this.lastRedisAccountByKey.set(k.id, k.accountId);
+      }
+      if (this.pendingSyncKeys === targetKeys) {
+        this.pendingSyncKeys = null;
+      }
+    })().finally(() => {
+      if (this.inflightSyncFlush === runSync) {
+        this.inflightSyncFlush = null;
+      }
+    });
+    this.inflightSyncFlush = runSync;
+    return runSync;
+  }
   async queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg) {
     if (statusCode !== 402 && statusCode !== 401 && statusCode !== 403) {
       return;
@@ -715599,7 +715680,7 @@ function isBlockedPrivateOrInternalHost(rawHost, options) {
   const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "").replace(/\.+$/, "");
   if (!host) return true;
   if (!host.includes(".") && !host.includes(":")) return true;
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home.arpa") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "vcap.me" || host.endsWith(".vcap.me") || host.endsWith(".nip.io") || host.endsWith(".sslip.io") || host.endsWith(".xip.io") || host.endsWith(".traefik.me")) {
+  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "instance-data" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me")) {
     return true;
   }
   if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return true;
@@ -715610,7 +715691,7 @@ function isBlockedPrivateOrInternalHost(rawHost, options) {
   }
   if (host.includes(":") || import_net.default.isIPv6(host)) {
     if (options?.blockAllIpv6) return true;
-    if (host === "::" || host === "::1" || /^(?:0+:){7}0*1?$/.test(host) || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("64:ff9b:") || host.startsWith("2001:db8:")) {
+    if (host === "::" || host === "::1" || /^(?:0+:){7}0*1?$/.test(host) || /^fe[89ab][0-9a-f]:/.test(host) || /^fe[cdef][0-9a-f]:/.test(host) || /^ff[0-9a-f]{2}:/.test(host) || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("64:ff9b:") || host.startsWith("100::") || host.startsWith("2001::") || /^2001:0+:/i.test(host) || /^2001:0*2:/i.test(host) || /^2001:0*db8(?::|$)/i.test(host)) {
       return true;
     }
     const sixToFour = host.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/);
@@ -716535,7 +716616,8 @@ var v2WidgetEndpoints = async (app) => {
             error: "message must be a string"
           };
         }
-        userMessage = userMessage.replace(/\x00+/g, "");
+        const maybeWellFormed = userMessage.toWellFormed;
+        userMessage = (typeof maybeWellFormed === "function" ? maybeWellFormed.call(userMessage) : userMessage).replace(/\x00+/g, "");
         if (!userMessage.trim()) {
           set.status = 400;
           return {
@@ -717123,7 +717205,9 @@ var v2WidgetEndpoints = async (app) => {
         }
       },
       {
-        body: t.Optional(t.Object({ dryRun: t.Optional(t.Boolean()) })),
+        body: t.Optional(
+          t.Object({ dryRun: t.Optional(t.Union([t.Boolean(), t.Null()])) })
+        ),
         detail: {
           tags: ["API"],
           description: "Auto-apply pending Supabase migrations"
@@ -717265,7 +717349,7 @@ var v2WidgetEndpoints = async (app) => {
         return { success: true, threads };
       },
       {
-        body: t.Object({ widgetId: t.Optional(t.String()) }),
+        body: t.Object({ widgetId: t.Optional(t.Union([t.String(), t.Null()])) }),
         detail: { tags: ["API"], description: "Sessions for a widget" }
       }
     );
@@ -717419,8 +717503,8 @@ var v2WidgetEndpoints = async (app) => {
       },
       {
         body: t.Object({
-          widgetId: t.Optional(t.String()),
-          threadId: t.Optional(t.String())
+          widgetId: t.Optional(t.Union([t.String(), t.Null()])),
+          threadId: t.Optional(t.Union([t.String(), t.Null()]))
         }),
         detail: { tags: ["API"], description: "Messages for a thread" }
       }
@@ -717813,19 +717897,28 @@ var v2MailEndpoints = async (app) => {
             }),
             subject: t.String({ description: "\uBA54\uC77C \uC81C\uBAA9" }),
             text: t.Optional(
-              t.String({
-                description: "\uD14D\uC2A4\uD2B8 \uBCF8\uBB38 (text \uB610\uB294 html \uC911 \uD558\uB098\uB294 \uD544\uC218)"
-              })
+              t.Union([
+                t.String({
+                  description: "\uD14D\uC2A4\uD2B8 \uBCF8\uBB38 (text \uB610\uB294 html \uC911 \uD558\uB098\uB294 \uD544\uC218)"
+                }),
+                t.Null()
+              ])
             ),
             html: t.Optional(
-              t.String({
-                description: "HTML \uBCF8\uBB38 (text \uB610\uB294 html \uC911 \uD558\uB098\uB294 \uD544\uC218)"
-              })
+              t.Union([
+                t.String({
+                  description: "HTML \uBCF8\uBB38 (text \uB610\uB294 html \uC911 \uD558\uB098\uB294 \uD544\uC218)"
+                }),
+                t.Null()
+              ])
             ),
             from: t.Optional(
-              t.String({
-                description: "\uBCF4\uB0B8 \uC8FC\uC18C (\uC0DD\uB7B5 \uC2DC NAVER_MAIL_USER). \uB124\uC774\uBC84\uB294 \uBCF4\uB0B8 \uC8FC\uC18C\uAC00 \uC778\uC99D \uACC4\uC815\uACFC \uAC19\uC544\uC57C \uD569\uB2C8\uB2E4."
-              })
+              t.Union([
+                t.String({
+                  description: "\uBCF4\uB0B8 \uC8FC\uC18C (\uC0DD\uB7B5 \uC2DC NAVER_MAIL_USER). \uB124\uC774\uBC84\uB294 \uBCF4\uB0B8 \uC8FC\uC18C\uAC00 \uC778\uC99D \uACC4\uC815\uACFC \uAC19\uC544\uC57C \uD569\uB2C8\uB2E4."
+                }),
+                t.Null()
+              ])
             )
           },
           {
@@ -718305,6 +718398,7 @@ var v2SmsEndpoints = async (app) => {
 var import_net2 = __toESM(require("net"));
 var MAX_SYSTEM_CHARS = 2e4;
 var MAX_PROMPT_CHARS = 3e4;
+var MAX_GENERATED_TEXT_CHARS = 2e5;
 var MAX_IMAGES = 5;
 var MAX_REMOTE_IMAGE_BYTES = 6 * 1024 * 1024;
 var MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
@@ -718317,7 +718411,10 @@ var BLOCKED_EXACT_HOSTS = /* @__PURE__ */ new Set([
   "lvh.me",
   "localtest.me",
   "vcap.me",
-  "traefik.me"
+  "traefik.me",
+  "nip.io",
+  "sslip.io",
+  "xip.io"
 ]);
 var BLOCKED_HOST_SUFFIXES = [
   ".localhost",
@@ -718332,6 +718429,9 @@ var BLOCKED_HOST_SUFFIXES = [
   ".private",
   ".svc",
   ".cluster.local",
+  ".compute.internal",
+  ".ec2.internal",
+  ".internal.cloudapp.net",
   ".nip.io",
   ".sslip.io",
   ".xip.io",
@@ -718454,15 +718554,18 @@ function prevalidateImageEntry(item) {
   if (!trimmed) {
     return { ok: false, error: "empty imageUrl entry" };
   }
-  if (trimmed.startsWith("data:")) {
+  if (/^data:/i.test(trimmed)) {
     if (trimmed.length > MAX_DATA_URI_CHARS) {
       return { ok: false, error: "data URI image exceeds maximum allowed size" };
     }
-    const m = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i.exec(trimmed);
+    const m = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(trimmed);
     if (!m) {
       return { ok: false, error: "invalid data URI format (must be base64 jpeg/png/webp/gif)" };
     }
-    const buf = Buffer.from(m[2], "base64");
+    const buf = Buffer.from(m[2].replace(/\s+/g, ""), "base64");
+    if (buf.byteLength > MAX_REMOTE_IMAGE_BYTES) {
+      return { ok: false, error: "data URI image exceeds 6MB limit" };
+    }
     const sniffed = sniffImageMime(buf);
     if (!sniffed) {
       return { ok: false, error: "data URI payload is not a valid image binary" };
@@ -718482,16 +718585,26 @@ function prevalidateImageEntry(item) {
   }
   return { ok: true, remoteUrl: validUrl.toString() };
 }
-async function fetchRemoteImageDataUri(remoteUrl, clientSignal) {
+async function fetchRemoteImageDataUri(remoteUrl, clientSignal, sharedBudget) {
   if (clientSignal?.aborted) {
     return { ok: false, fatal: false, error: "client aborted request" };
   }
+  if (sharedBudget?.exceeded) {
+    return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
+  }
   const deadline = createCombinedDeadlineSignal(8e3, clientSignal);
+  const onBudgetAbort = () => {
+  };
+  if (sharedBudget) {
+    sharedBudget.signal.addEventListener("abort", onBudgetAbort, { once: true });
+  }
   try {
+    const anySignalFn = AbortSignal.any;
+    const fetchSig = sharedBudget && typeof anySignalFn === "function" ? anySignalFn([deadline.signal, sharedBudget.signal]) : deadline.signal;
     const resp = await fetch(remoteUrl, {
       method: "GET",
       redirect: "error",
-      signal: deadline.signal
+      signal: fetchSig
     });
     if (!resp.ok) {
       void resp.body?.cancel().catch(() => {
@@ -718513,20 +718626,45 @@ async function fetchRemoteImageDataUri(remoteUrl, clientSignal) {
     let headerChecked = false;
     try {
       while (true) {
+        if (sharedBudget?.exceeded) {
+          await reader.cancel().catch(() => {
+          });
+          return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
+        }
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
           total += value.byteLength;
           if (total > MAX_REMOTE_IMAGE_BYTES) {
+            if (sharedBudget) {
+              sharedBudget.totalBytes -= total - value.byteLength;
+            }
             await reader.cancel().catch(() => {
             });
             return { ok: false, fatal: false, error: "remote image stream exceeded 6MB limit" };
           }
+          if (sharedBudget) {
+            sharedBudget.totalBytes += value.byteLength;
+            if (sharedBudget.totalBytes > MAX_TOTAL_IMAGE_BYTES) {
+              sharedBudget.exceeded = true;
+              sharedBudget.abortAll();
+              await reader.cancel().catch(() => {
+              });
+              return {
+                ok: false,
+                fatal: true,
+                error: "combined image payload exceeds 12MB limit"
+              };
+            }
+          }
           chunks.push(value);
           if (!headerChecked && total >= 12) {
             headerChecked = true;
-            const head2 = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks.map((c) => Buffer.from(c)));
+            const head2 = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
             if (!sniffImageMime(head2)) {
+              if (sharedBudget) {
+                sharedBudget.totalBytes -= total;
+              }
               await reader.cancel().catch(() => {
               });
               return {
@@ -718544,9 +718682,12 @@ async function fetchRemoteImageDataUri(remoteUrl, clientSignal) {
       } catch {
       }
     }
-    const merged = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+    const merged = Buffer.concat(chunks);
     const mime2 = sniffImageMime(merged);
     if (!mime2) {
+      if (sharedBudget) {
+        sharedBudget.totalBytes -= total;
+      }
       return { ok: false, fatal: false, error: "remote file is not a supported image (jpeg/png/webp/gif)" };
     }
     return {
@@ -718555,9 +718696,15 @@ async function fetchRemoteImageDataUri(remoteUrl, clientSignal) {
       byteLength: merged.byteLength
     };
   } catch (err) {
+    if (sharedBudget?.exceeded) {
+      return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, fatal: false, error: msg };
   } finally {
+    if (sharedBudget) {
+      sharedBudget.signal.removeEventListener("abort", onBudgetAbort);
+    }
     deadline.cleanup();
   }
 }
@@ -718648,15 +718795,46 @@ var v2LlmEndpoints = async (app) => {
         let loadedImages = 0;
         let totalImageBytes = 0;
         if (prevalidatedImages.length > 0) {
+          let inlineBytesTotal = 0;
+          for (const entry of prevalidatedImages) {
+            if (entry.inlineBytes) {
+              inlineBytesTotal += entry.inlineBytes;
+            }
+          }
+          if (inlineBytesTotal > MAX_TOTAL_IMAGE_BYTES) {
+            set.status = 413;
+            return {
+              success: false,
+              error: `combined image payload exceeds ${Math.floor(MAX_TOTAL_IMAGE_BYTES / (1024 * 1024))}MB limit`
+            };
+          }
+          const budgetCtrl = new AbortController();
+          const sharedBudget = {
+            totalBytes: inlineBytesTotal,
+            exceeded: false,
+            abortAll: () => budgetCtrl.abort(),
+            signal: budgetCtrl.signal
+          };
           const results = await Promise.all(
             prevalidatedImages.map(
               (entry) => entry.inlineDataUri ? Promise.resolve({
                 ok: true,
                 dataUri: entry.inlineDataUri,
                 byteLength: entry.inlineBytes ?? 0
-              }) : fetchRemoteImageDataUri(entry.remoteUrl, request?.signal)
+              }) : fetchRemoteImageDataUri(
+                entry.remoteUrl,
+                request?.signal,
+                sharedBudget
+              )
             )
           );
+          if (sharedBudget.exceeded || results.some((r) => r.fatal)) {
+            set.status = 413;
+            return {
+              success: false,
+              error: `combined image payload exceeds ${Math.floor(MAX_TOTAL_IMAGE_BYTES / (1024 * 1024))}MB limit`
+            };
+          }
           for (const res of results) {
             if (!res.ok || !res.dataUri) {
               console.warn("[v2/admin/llm/generate] skipped unreachable image:", res.error);
@@ -718694,6 +718872,7 @@ var v2LlmEndpoints = async (app) => {
         const llmDeadline = createCombinedDeadlineSignal(35e3, request?.signal);
         try {
           const chunks = [];
+          let totalChars = 0;
           for await (const chunk of provider.stream(
             {
               messages,
@@ -718704,7 +718883,12 @@ var v2LlmEndpoints = async (app) => {
             llmDeadline.signal
           )) {
             if (typeof chunk === "string" && chunk.length > 0) {
-              chunks.push(chunk);
+              const remain = MAX_GENERATED_TEXT_CHARS - totalChars;
+              if (remain <= 0) break;
+              const slice = chunk.length <= remain ? chunk : chunk.slice(0, remain);
+              chunks.push(slice);
+              totalChars += slice.length;
+              if (totalChars >= MAX_GENERATED_TEXT_CHARS) break;
             }
           }
           const text = chunks.join("").trim();
@@ -718744,8 +718928,8 @@ var v2LlmEndpoints = async (app) => {
               ...err?.code ? { code: err.code } : {}
             };
           }
-          if (err?.code === "UPSTREAM_CLIENT_ERROR" && err?.statusCode === 413) {
-            set.status = 413;
+          if (err?.code === "UPSTREAM_CLIENT_ERROR") {
+            set.status = err?.statusCode === 413 ? 413 : 502;
             return {
               success: false,
               error: message,
@@ -718765,16 +718949,36 @@ var v2LlmEndpoints = async (app) => {
       {
         body: t.Object(
           {
-            system: t.Optional(t.String({ description: "\uC2DC\uC2A4\uD15C \uD504\uB86C\uD504\uD2B8 (\uC120\uD0DD)" })),
+            system: t.Optional(
+              t.Union([t.String({ description: "\uC2DC\uC2A4\uD15C \uD504\uB86C\uD504\uD2B8 (\uC120\uD0DD)" }), t.Null()])
+            ),
             prompt: t.String({ description: "\uC0AC\uC6A9\uC790 \uD504\uB86C\uD504\uD2B8 (\uD544\uC218)" }),
             imageUrls: t.Optional(
-              t.Array(t.String(), {
-                description: "\uBA40\uD2F0\uBAA8\uB2EC \uC774\uBBF8\uC9C0 HTTPS URL \uB610\uB294 base64 data URI \uBC30\uC5F4 (\uCD5C\uB300 5\uC7A5)"
-              })
+              t.Union([
+                t.Array(t.String(), {
+                  description: "\uBA40\uD2F0\uBAA8\uB2EC \uC774\uBBF8\uC9C0 HTTPS URL \uB610\uB294 base64 data URI \uBC30\uC5F4 (\uCD5C\uB300 5\uC7A5)"
+                }),
+                t.Null()
+              ])
             ),
-            maxTokens: t.Optional(t.Number({ description: "\uCD5C\uB300 \uCD9C\uB825 \uD1A0\uD070 \uC218 (\uAE30\uBCF8 1600, \uCD5C\uB300 4096)" })),
-            temperature: t.Optional(t.Number({ description: "\uC0D8\uD50C\uB9C1 \uC628\uB3C4 0~2 (\uAE30\uBCF8 0.4)" })),
-            model: t.Optional(t.String({ description: "\uBAA8\uB378 \uC624\uBC84\uB77C\uC774\uB4DC (\uC0DD\uB7B5 \uC2DC \uC11C\uBC84 LLM_MODEL \uC0AC\uC6A9)" }))
+            maxTokens: t.Optional(
+              t.Union([
+                t.Number({ description: "\uCD5C\uB300 \uCD9C\uB825 \uD1A0\uD070 \uC218 (\uAE30\uBCF8 1600, \uCD5C\uB300 4096)" }),
+                t.Null()
+              ])
+            ),
+            temperature: t.Optional(
+              t.Union([
+                t.Number({ description: "\uC0D8\uD50C\uB9C1 \uC628\uB3C4 0~2 (\uAE30\uBCF8 0.4)" }),
+                t.Null()
+              ])
+            ),
+            model: t.Optional(
+              t.Union([
+                t.String({ description: "\uBAA8\uB378 \uC624\uBC84\uB77C\uC774\uB4DC (\uC0DD\uB7B5 \uC2DC \uC11C\uBC84 LLM_MODEL \uC0AC\uC6A9)" }),
+                t.Null()
+              ])
+            )
           },
           {
             examples: [
@@ -719209,6 +719413,8 @@ function inspectRootJsonObject(text) {
   let rootPropCount = 0;
   let protoPayloadChars = 0;
   let structuralWsChars = 0;
+  let maxKnownPrimaryRawChars = 0;
+  let maxKnownAuxRawChars = 0;
   const len = text.length;
   let i = 0;
   const skipWs = () => {
@@ -719237,7 +719443,14 @@ function inspectRootJsonObject(text) {
   };
   skipWs();
   if (i >= len || text.charCodeAt(i) !== 123) {
-    return { rootPropCount: 0, protoPayloadChars: 0, structuralWsChars, duplicateValues };
+    return {
+      rootPropCount: 0,
+      protoPayloadChars: 0,
+      structuralWsChars,
+      maxKnownPrimaryRawChars: 0,
+      maxKnownAuxRawChars: 0,
+      duplicateValues
+    };
   }
   i++;
   while (i < len) {
@@ -719290,6 +719503,7 @@ function inspectRootJsonObject(text) {
       i++;
     }
     const valEnd = i;
+    const rawValSpan = valEnd - valStart;
     let keyName;
     try {
       keyName = JSON.parse(text.slice(keyStart, keyEnd));
@@ -719298,7 +719512,15 @@ function inspectRootJsonObject(text) {
     }
     if (typeof keyName !== "string") continue;
     if (keyName === "__proto__" || keyName === "constructor" || keyName === "prototype") {
-      protoPayloadChars += keyEnd - keyStart + (valEnd - valStart);
+      protoPayloadChars += keyEnd - keyStart + rawValSpan;
+    } else if (keyName === "message" || keyName === "widgetId" || keyName === "accessToken") {
+      if (rawValSpan > maxKnownPrimaryRawChars) {
+        maxKnownPrimaryRawChars = rawValSpan;
+      }
+    } else if (keyName === "threadId" || keyName === "browserInfo" || keyName === "search") {
+      if (rawValSpan > maxKnownAuxRawChars) {
+        maxKnownAuxRawChars = rawValSpan;
+      }
     }
     const prevSlice = firstSlice.get(keyName);
     if (!prevSlice) {
@@ -719320,7 +719542,14 @@ function inspectRootJsonObject(text) {
       }
     }
   }
-  return { rootPropCount, protoPayloadChars, structuralWsChars, duplicateValues };
+  return {
+    rootPropCount,
+    protoPayloadChars,
+    structuralWsChars,
+    maxKnownPrimaryRawChars,
+    maxKnownAuxRawChars,
+    duplicateValues
+  };
 }
 var createApp = async (serverless = false) => {
   const app = new Elysia({
@@ -719586,7 +719815,6 @@ var createApp = async (serverless = false) => {
     if (mediaType === "application/json" || mediaType.endsWith("+json")) {
       const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
       if (!text) return {};
-      const parsed = JSON.parse(text);
       let reqPath = "/";
       try {
         reqPath = normalizePathname(
@@ -719596,6 +719824,25 @@ var createApp = async (serverless = false) => {
         reqPath = "/";
       }
       const isWidgetPublicRoute = reqPath === "/v2/ask" || reqPath === "/v2/widget/create-thread" || reqPath === "/v2/widget/view";
+      if (reqPath === "/v2/widget/view" && text.length > 4e3) {
+        throw new Error("PAYLOAD_TOO_LARGE");
+      }
+      if (reqPath === "/v2/widget/create-thread" && text.length > 6e3) {
+        throw new Error("PAYLOAD_TOO_LARGE");
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch (parseErr) {
+        if (isWidgetPublicRoute) {
+          const nonObjLimit = reqPath === "/v2/widget/view" ? 2e3 : 4e3;
+          if (text.length > nonObjLimit) {
+            throw new Error("PAYLOAD_TOO_LARGE");
+          }
+          return text;
+        }
+        throw parseErr;
+      }
       if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
         const nonObjLimit = reqPath === "/v2/widget/view" ? 2e3 : 4e3;
         if (isWidgetPublicRoute && text.length > nonObjLimit) {
@@ -719626,9 +719873,19 @@ var createApp = async (serverless = false) => {
         delete parsed["__proto__"];
       }
       if (isWidgetPublicRoute) {
-        const { rootPropCount, protoPayloadChars, structuralWsChars, duplicateValues } = inspectRootJsonObject(text);
+        const {
+          rootPropCount,
+          protoPayloadChars,
+          structuralWsChars,
+          maxKnownPrimaryRawChars,
+          maxKnownAuxRawChars,
+          duplicateValues
+        } = inspectRootJsonObject(text);
         const maxRootProps = reqPath === "/v2/ask" ? 32 : 12;
-        if (rootPropCount > maxRootProps || protoPayloadChars > protoLimit || structuralWsChars > 2e3) {
+        const primaryRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16e3;
+        const auxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 6e3;
+        const askMsgHandlesLimit = reqPath === "/v2/ask" && typeof parsed.message === "string" && parsed.message.length > 4e3;
+        if (rootPropCount > maxRootProps || protoPayloadChars > protoLimit || structuralWsChars > 2e3 || !askMsgHandlesLimit && maxKnownPrimaryRawChars > primaryRawLimit || maxKnownAuxRawChars > auxRawLimit) {
           throw new Error("PAYLOAD_TOO_LARGE");
         }
         if (duplicateValues.size > 0) {
@@ -719674,6 +719931,10 @@ var createApp = async (serverless = false) => {
       const isPublicWidgetForm = reqFormPath === "/v2/ask" || reqFormPath === "/v2/widget/create-thread" || reqFormPath === "/v2/widget/view";
       const maxFormPairs = reqFormPath === "/v2/ask" ? 32 : 12;
       if (isPublicWidgetForm) {
+        const maxRawFormChars = reqFormPath === "/v2/widget/view" ? 2500 : reqFormPath === "/v2/widget/create-thread" ? 4500 : 16384;
+        if (text.length > maxRawFormChars) {
+          throw new Error("PAYLOAD_TOO_LARGE");
+        }
         let ampersands = 0;
         for (let idx = 0; idx < text.length; idx++) {
           if (text.charCodeAt(idx) === 38) {

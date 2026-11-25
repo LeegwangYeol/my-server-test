@@ -1993,6 +1993,160 @@ describe("Adversarial Security Test Suite (Requirement R2)", () => {
         expect(isValidWidgetIconUrl("https://127.0.0.1.nip.io/icon.png")).toBe(false);
         expect(isValidWidgetIconUrl("https://cdn.tokki.app/icons/bot.webp")).toBe(true);
       });
+
+      test("2026-11-26 Hardening: self-heals Upstash ERR_NO_KEYS_CONFIGURED & degraded syncKeys while preserving L1 EXHAUSTED states, blocks malformed JSON / \\uXXXX escape / %XX form bombs (413 & 403), and blocks IPv6 link-local/multicast/Teredo/cloud SSRF", async () => {
+        const { MemoryKeyStore } = await import("../lib/llm/key-manager/stores/memory");
+        const { UpstashRedisKeyStore } = await import(
+          "../lib/llm/key-manager/stores/upstash-redis"
+        );
+        const { isBlockedRemoteImageHost } = await import(
+          "../src/endpoints/v2/llm-endpoints"
+        );
+        const { isValidWidgetIconUrl } = await import("../lib/url-guard");
+
+        // 1. UpstashRedisKeyStore reconciles deferred syncKeys AND self-heals mid-flight ERR_NO_KEYS_CONFIGURED without resurrecting L1 EXHAUSTED keys
+        const origFetch = globalThis.fetch;
+        try {
+          let phase: "down" | "evicted" | "healthy" = "down";
+          let evalCount = 0;
+          const pipelines: any[][][] = [];
+
+          globalThis.fetch = (async (input: any, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.url;
+            if (url.startsWith("https://mock-upstash-20261126.local")) {
+              if (phase === "down") {
+                return new Response("Timeout", { status: 504 });
+              }
+              if (url.endsWith("/pipeline")) {
+                const cmds = JSON.parse(String(init?.body ?? "[]"));
+                pipelines.push(cmds);
+                return new Response(
+                  JSON.stringify(cmds.map(() => ({ result: "OK" }))),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              if (url.endsWith("/eval")) {
+                evalCount++;
+                if (phase === "evicted" && evalCount === 1) {
+                  phase = "healthy";
+                  return new Response(
+                    JSON.stringify({ result: [null, "ERR_NO_KEYS_CONFIGURED"] }),
+                    { status: 200, headers: { "content-type": "application/json" } },
+                  );
+                }
+                return new Response(
+                  JSON.stringify({ result: ["k-good", "k-good:2000:nonce"] }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+            }
+            return origFetch(input, init);
+          }) as any;
+
+          const mem = new MemoryKeyStore();
+          const upstash = new UpstashRedisKeyStore(
+            "https://mock-upstash-20261126.local",
+            "tok",
+            { timeoutMs: 50, breakerDurationMs: 60_000, memoryFallback: mem },
+          );
+          await upstash.syncKeys([
+            { id: "k-dead", apiKey: "sk-1", accountId: "acc-dead", tier: 0, weight: 10, maxConcurrency: 5 },
+            { id: "k-good", apiKey: "sk-2", accountId: "acc-good", tier: 0, weight: 10, maxConcurrency: 5 },
+          ]);
+          // Exhaust k-dead in L1 (simulating an earlier 402 that was already flushed before Redis eviction)
+          await mem.releaseKey("k-dead", "init-402", 402, Infinity, "Bankrupt");
+
+          // Redis recovers from cold-start timeout, then reports ERR_NO_KEYS_CONFIGURED on first eval (simulated eviction)
+          phase = "evicted";
+          const resLease = await upstash.reserveKey();
+          expect(resLease?.keyId).toBe("k-good");
+          expect(evalCount).toBe(2);
+          const allCmds = pipelines.flat();
+          expect(
+            allCmds.some(
+              (c) => c[0] === "SADD" && c[1] === "openrouter:keys:list",
+            ),
+          ).toBe(true);
+          expect(
+            allCmds.some(
+              (c) =>
+                c[0] === "HSET" &&
+                c[1] === "openrouter:key:k-dead" &&
+                c[3] === "EXHAUSTED",
+            ),
+          ).toBe(true);
+        } finally {
+          globalThis.fetch = origFetch;
+        }
+
+        // 2. Malformed JSON oversized bombs -> HTTP 413, small malformed JSON on /v2/ask & /v2/widget/create-thread -> HTTP 403
+        const resMalformedBombAsk = await postJson(
+          app,
+          "/v2/ask",
+          `{"widgetId":"unreg","message":"${"M".repeat(5000)}`,
+        );
+        expect(resMalformedBombAsk.status).toBe(413);
+
+        const resMalformedBombView = await postJson(
+          app,
+          "/v2/widget/view",
+          `{"widgetId":"${"V".repeat(2500)}`,
+        );
+        expect(resMalformedBombView.status).toBe(413);
+
+        const resMalformedSmallAsk = await postJson(app, "/v2/ask", `{broken-json`);
+        expect(resMalformedSmallAsk.status).toBe(403);
+
+        const resMalformedSmallThread = await postJson(
+          app,
+          "/v2/widget/create-thread",
+          `{broken-json`,
+        );
+        expect(resMalformedSmallThread.status).toBe(403);
+
+        // 3. \uXXXX 6x JSON escape-amplification & %XX URL-encoded form amplification -> HTTP 413
+        const unicodeEscapedView = `{"widgetId":"${"\\u0041".repeat(1900)}"}`;
+        const resUnicodeView = await postJson(app, "/v2/widget/view", unicodeEscapedView);
+        expect(resUnicodeView.status).toBe(413);
+
+        const unicodeEscapedAskMsg = `{"widgetId":"${VALID_WIDGET_ID}","message":"${"\\u0041".repeat(3800)}"}`;
+        const resUnicodeAsk = await postJson(app, "/v2/ask", unicodeEscapedAskMsg);
+        expect(resUnicodeAsk.status).toBe(413);
+
+        const unicodeEscapedAux = `{"widgetId":"${VALID_WIDGET_ID}","message":"hi","browserInfo":{"x":"${"\\u0041".repeat(1800)}"}}`;
+        const resUnicodeAux = await postJson(app, "/v2/ask", unicodeEscapedAux);
+        expect(resUnicodeAux.status).toBe(413);
+
+        const resFormUrlEncodedBomb = await app.handle(
+          new Request("http://localhost/v2/widget/view", {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: `widgetId=${"%E2%82%AC".repeat(1500)}`,
+          }),
+        );
+        expect(resFormUrlEncodedBomb.status).toBe(413);
+
+        const resFormAskExtraBomb = await app.handle(
+          new Request("http://localhost/v2/ask", {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: `widgetId=${VALID_WIDGET_ID}&message=hi&junk=${"X".repeat(20_000)}`,
+          }),
+        );
+        expect(resFormAskExtraBomb.status).toBe(413);
+
+        // 4. IPv6 Link-Local fe80::/10 (fe90::1), Multicast ff00::/8 (ff02::1), Site-Local fec0::1, Teredo 2001::1, & cloud internal suffixes blocked
+        expect(isValidWidgetIconUrl("http://[fe90::1]/icon.png")).toBe(false);
+        expect(isValidWidgetIconUrl("http://[ff02::1]/icon.png")).toBe(false);
+        expect(isValidWidgetIconUrl("http://[fec0::1]/icon.png")).toBe(false);
+        expect(isValidWidgetIconUrl("http://[2001::1]/icon.png")).toBe(false);
+        expect(isValidWidgetIconUrl("https://ip-10-0-0-1.ec2.internal/icon.png")).toBe(false);
+        expect(isValidWidgetIconUrl("https://nip.io/icon.png")).toBe(false);
+
+        expect(isBlockedRemoteImageHost("ip-10-0-0-1.ec2.internal")).toBe(true);
+        expect(isBlockedRemoteImageHost("vm.internal.cloudapp.net")).toBe(true);
+        expect(isBlockedRemoteImageHost("nip.io")).toBe(true);
+      });
     });
   });
 });

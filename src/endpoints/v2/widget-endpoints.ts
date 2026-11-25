@@ -648,7 +648,13 @@ export const v2WidgetEndpoints = async (app: any) => {
             error: "message must be a string",
           };
         }
-        userMessage = userMessage.replace(/\x00+/g, "");
+        const maybeWellFormed = (userMessage as unknown as { toWellFormed?: () => string })
+          .toWellFormed;
+        userMessage = (
+          typeof maybeWellFormed === "function"
+            ? maybeWellFormed.call(userMessage)
+            : userMessage
+        ).replace(/\x00+/g, "");
         if (!userMessage.trim()) {
           set.status = 400;
           return {
@@ -1446,7 +1452,9 @@ export const v2WidgetEndpoints = async (app: any) => {
         }
       },
       {
-        body: t.Optional(t.Object({ dryRun: t.Optional(t.Boolean()) })),
+        body: t.Optional(
+          t.Object({ dryRun: t.Optional(t.Union([t.Boolean(), t.Null()])) }),
+        ),
         detail: {
           tags: ["API"],
           description: "Auto-apply pending Supabase migrations",
@@ -1635,7 +1643,7 @@ export const v2WidgetEndpoints = async (app: any) => {
         return { success: true, threads };
       },
       {
-        body: t.Object({ widgetId: t.Optional(t.String()) }),
+        body: t.Object({ widgetId: t.Optional(t.Union([t.String(), t.Null()])) }),
         detail: { tags: ["API"], description: "Sessions for a widget" },
       },
     );
@@ -1853,8 +1861,8 @@ export const v2WidgetEndpoints = async (app: any) => {
       },
       {
         body: t.Object({
-          widgetId: t.Optional(t.String()),
-          threadId: t.Optional(t.String()),
+          widgetId: t.Optional(t.Union([t.String(), t.Null()])),
+          threadId: t.Optional(t.Union([t.String(), t.Null()])),
         }),
         detail: { tags: ["API"], description: "Messages for a thread" },
       },

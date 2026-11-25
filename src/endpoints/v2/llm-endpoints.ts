@@ -6,6 +6,7 @@ import { timingSafeMatch } from "./widget-endpoints";
 
 const MAX_SYSTEM_CHARS = 20_000;
 const MAX_PROMPT_CHARS = 30_000;
+const MAX_GENERATED_TEXT_CHARS = 200_000;
 const MAX_IMAGES = 5;
 const MAX_REMOTE_IMAGE_BYTES = 6 * 1024 * 1024; // 6MB per remote image
 const MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024; // 12MB aggregate cap across all images
@@ -20,6 +21,9 @@ const BLOCKED_EXACT_HOSTS = new Set([
   "localtest.me",
   "vcap.me",
   "traefik.me",
+  "nip.io",
+  "sslip.io",
+  "xip.io",
 ]);
 
 const BLOCKED_HOST_SUFFIXES = [
@@ -35,6 +39,9 @@ const BLOCKED_HOST_SUFFIXES = [
   ".private",
   ".svc",
   ".cluster.local",
+  ".compute.internal",
+  ".ec2.internal",
+  ".internal.cloudapp.net",
   ".nip.io",
   ".sslip.io",
   ".xip.io",
@@ -215,6 +222,13 @@ interface PrevalidatedImage {
   error?: string;
 }
 
+interface SharedImageBudget {
+  totalBytes: number;
+  exceeded: boolean;
+  abortAll: () => void;
+  signal: AbortSignal;
+}
+
 function prevalidateImageEntry(item: unknown): PrevalidatedImage {
   if (typeof item !== "string") {
     return { ok: false, error: "imageUrls items must be strings" };
@@ -223,15 +237,18 @@ function prevalidateImageEntry(item: unknown): PrevalidatedImage {
   if (!trimmed) {
     return { ok: false, error: "empty imageUrl entry" };
   }
-  if (trimmed.startsWith("data:")) {
+  if (/^data:/i.test(trimmed)) {
     if (trimmed.length > MAX_DATA_URI_CHARS) {
       return { ok: false, error: "data URI image exceeds maximum allowed size" };
     }
-    const m = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i.exec(trimmed);
+    const m = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(trimmed);
     if (!m) {
       return { ok: false, error: "invalid data URI format (must be base64 jpeg/png/webp/gif)" };
     }
-    const buf = Buffer.from(m[2], "base64");
+    const buf = Buffer.from(m[2].replace(/\s+/g, ""), "base64");
+    if (buf.byteLength > MAX_REMOTE_IMAGE_BYTES) {
+      return { ok: false, error: "data URI image exceeds 6MB limit" };
+    }
     const sniffed = sniffImageMime(buf);
     if (!sniffed) {
       return { ok: false, error: "data URI payload is not a valid image binary" };
@@ -255,17 +272,32 @@ function prevalidateImageEntry(item: unknown): PrevalidatedImage {
 async function fetchRemoteImageDataUri(
   remoteUrl: string,
   clientSignal?: AbortSignal,
+  sharedBudget?: SharedImageBudget,
 ): Promise<ImageResolveResult> {
   if (clientSignal?.aborted) {
     return { ok: false, fatal: false, error: "client aborted request" };
   }
+  if (sharedBudget?.exceeded) {
+    return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
+  }
 
   const deadline = createCombinedDeadlineSignal(8_000, clientSignal);
+  const onBudgetAbort = () => {
+    /* handled via Promise.race / sharedBudget.exceeded */
+  };
+  if (sharedBudget) {
+    sharedBudget.signal.addEventListener("abort", onBudgetAbort, { once: true });
+  }
   try {
+    const anySignalFn = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+    const fetchSig =
+      sharedBudget && typeof anySignalFn === "function"
+        ? anySignalFn([deadline.signal, sharedBudget.signal])
+        : deadline.signal;
     const resp = await fetch(remoteUrl, {
       method: "GET",
       redirect: "error",
-      signal: deadline.signal,
+      signal: fetchSig,
     });
     if (!resp.ok) {
       void resp.body?.cancel().catch(() => {});
@@ -285,23 +317,44 @@ async function fetchRemoteImageDataUri(
     let headerChecked = false;
     try {
       while (true) {
+        if (sharedBudget?.exceeded) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
+        }
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
           total += value.byteLength;
           if (total > MAX_REMOTE_IMAGE_BYTES) {
+            // Reclaim any bytes we has not yet committed or roll back partial count if single image exceeded 6MB
+            if (sharedBudget) {
+              sharedBudget.totalBytes -= total - value.byteLength;
+            }
             await reader.cancel().catch(() => {});
             return { ok: false, fatal: false, error: "remote image stream exceeded 6MB limit" };
+          }
+          if (sharedBudget) {
+            sharedBudget.totalBytes += value.byteLength;
+            if (sharedBudget.totalBytes > MAX_TOTAL_IMAGE_BYTES) {
+              sharedBudget.exceeded = true;
+              sharedBudget.abortAll();
+              await reader.cancel().catch(() => {});
+              return {
+                ok: false,
+                fatal: true,
+                error: "combined image payload exceeds 12MB limit",
+              };
+            }
           }
           chunks.push(value);
           // Early magic-byte check as soon as >= 12 bytes arrive so HTML/JSON/video streams abort before buffering 6MB
           if (!headerChecked && total >= 12) {
             headerChecked = true;
-            const head =
-              chunks.length === 1
-                ? chunks[0]
-                : Buffer.concat(chunks.map((c) => Buffer.from(c)));
+            const head = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
             if (!sniffImageMime(head)) {
+              if (sharedBudget) {
+                sharedBudget.totalBytes -= total;
+              }
               await reader.cancel().catch(() => {});
               return {
                 ok: false,
@@ -319,9 +372,12 @@ async function fetchRemoteImageDataUri(
         /* noop */
       }
     }
-    const merged = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+    const merged = Buffer.concat(chunks);
     const mime = sniffImageMime(merged);
     if (!mime) {
+      if (sharedBudget) {
+        sharedBudget.totalBytes -= total;
+      }
       return { ok: false, fatal: false, error: "remote file is not a supported image (jpeg/png/webp/gif)" };
     }
     return {
@@ -330,9 +386,15 @@ async function fetchRemoteImageDataUri(
       byteLength: merged.byteLength,
     };
   } catch (err) {
+    if (sharedBudget?.exceeded) {
+      return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, fatal: false, error: msg };
   } finally {
+    if (sharedBudget) {
+      sharedBudget.signal.removeEventListener("abort", onBudgetAbort);
+    }
     deadline.cleanup();
   }
 }
@@ -470,6 +532,28 @@ export const v2LlmEndpoints = async (app: any) => {
         let loadedImages = 0;
         let totalImageBytes = 0;
         if (prevalidatedImages.length > 0) {
+          let inlineBytesTotal = 0;
+          for (const entry of prevalidatedImages) {
+            if (entry.inlineBytes) {
+              inlineBytesTotal += entry.inlineBytes;
+            }
+          }
+          if (inlineBytesTotal > MAX_TOTAL_IMAGE_BYTES) {
+            set.status = 413;
+            return {
+              success: false,
+              error: `combined image payload exceeds ${Math.floor(MAX_TOTAL_IMAGE_BYTES / (1024 * 1024))}MB limit`,
+            };
+          }
+
+          const budgetCtrl = new AbortController();
+          const sharedBudget: SharedImageBudget = {
+            totalBytes: inlineBytesTotal,
+            exceeded: false,
+            abortAll: () => budgetCtrl.abort(),
+            signal: budgetCtrl.signal,
+          };
+
           const results = await Promise.all(
             prevalidatedImages.map((entry) =>
               entry.inlineDataUri
@@ -478,9 +562,22 @@ export const v2LlmEndpoints = async (app: any) => {
                     dataUri: entry.inlineDataUri,
                     byteLength: entry.inlineBytes ?? 0,
                   })
-                : fetchRemoteImageDataUri(entry.remoteUrl!, request?.signal),
+                : fetchRemoteImageDataUri(
+                    entry.remoteUrl!,
+                    request?.signal,
+                    sharedBudget,
+                  ),
             ),
           );
+
+          if (sharedBudget.exceeded || results.some((r) => r.fatal)) {
+            set.status = 413;
+            return {
+              success: false,
+              error: `combined image payload exceeds ${Math.floor(MAX_TOTAL_IMAGE_BYTES / (1024 * 1024))}MB limit`,
+            };
+          }
+
           for (const res of results) {
             if (!res.ok || !res.dataUri) {
               console.warn("[v2/admin/llm/generate] skipped unreachable image:", res.error);
@@ -521,6 +618,7 @@ export const v2LlmEndpoints = async (app: any) => {
         const llmDeadline = createCombinedDeadlineSignal(35_000, request?.signal);
         try {
           const chunks: string[] = [];
+          let totalChars = 0;
           for await (const chunk of provider.stream(
             {
               messages,
@@ -531,7 +629,12 @@ export const v2LlmEndpoints = async (app: any) => {
             llmDeadline.signal,
           )) {
             if (typeof chunk === "string" && chunk.length > 0) {
-              chunks.push(chunk);
+              const remain = MAX_GENERATED_TEXT_CHARS - totalChars;
+              if (remain <= 0) break;
+              const slice = chunk.length <= remain ? chunk : chunk.slice(0, remain);
+              chunks.push(slice);
+              totalChars += slice.length;
+              if (totalChars >= MAX_GENERATED_TEXT_CHARS) break;
             }
           }
           const text = chunks.join("").trim();
@@ -593,8 +696,8 @@ export const v2LlmEndpoints = async (app: any) => {
             };
           }
 
-          if (err?.code === "UPSTREAM_CLIENT_ERROR" && err?.statusCode === 413) {
-            set.status = 413;
+          if (err?.code === "UPSTREAM_CLIENT_ERROR") {
+            set.status = err?.statusCode === 413 ? 413 : 502;
             return {
               success: false,
               error: message,
@@ -620,16 +723,36 @@ export const v2LlmEndpoints = async (app: any) => {
       {
         body: t.Object(
           {
-            system: t.Optional(t.String({ description: "시스템 프롬프트 (선택)" })),
+            system: t.Optional(
+              t.Union([t.String({ description: "시스템 프롬프트 (선택)" }), t.Null()]),
+            ),
             prompt: t.String({ description: "사용자 프롬프트 (필수)" }),
             imageUrls: t.Optional(
-              t.Array(t.String(), {
-                description: "멀티모달 이미지 HTTPS URL 또는 base64 data URI 배열 (최대 5장)",
-              }),
+              t.Union([
+                t.Array(t.String(), {
+                  description: "멀티모달 이미지 HTTPS URL 또는 base64 data URI 배열 (최대 5장)",
+                }),
+                t.Null(),
+              ]),
             ),
-            maxTokens: t.Optional(t.Number({ description: "최대 출력 토큰 수 (기본 1600, 최대 4096)" })),
-            temperature: t.Optional(t.Number({ description: "샘플링 온도 0~2 (기본 0.4)" })),
-            model: t.Optional(t.String({ description: "모델 오버라이드 (생략 시 서버 LLM_MODEL 사용)" })),
+            maxTokens: t.Optional(
+              t.Union([
+                t.Number({ description: "최대 출력 토큰 수 (기본 1600, 최대 4096)" }),
+                t.Null(),
+              ]),
+            ),
+            temperature: t.Optional(
+              t.Union([
+                t.Number({ description: "샘플링 온도 0~2 (기본 0.4)" }),
+                t.Null(),
+              ]),
+            ),
+            model: t.Optional(
+              t.Union([
+                t.String({ description: "모델 오버라이드 (생략 시 서버 LLM_MODEL 사용)" }),
+                t.Null(),
+              ]),
+            ),
           },
           {
             examples: [

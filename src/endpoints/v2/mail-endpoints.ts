@@ -179,20 +179,29 @@ export const v2MailEndpoints = async (app: any) => {
             }),
             subject: t.String({ description: "메일 제목" }),
             text: t.Optional(
-              t.String({
-                description: "텍스트 본문 (text 또는 html 중 하나는 필수)",
-              }),
+              t.Union([
+                t.String({
+                  description: "텍스트 본문 (text 또는 html 중 하나는 필수)",
+                }),
+                t.Null(),
+              ]),
             ),
             html: t.Optional(
-              t.String({
-                description: "HTML 본문 (text 또는 html 중 하나는 필수)",
-              }),
+              t.Union([
+                t.String({
+                  description: "HTML 본문 (text 또는 html 중 하나는 필수)",
+                }),
+                t.Null(),
+              ]),
             ),
             from: t.Optional(
-              t.String({
-                description:
-                  "보낸 주소 (생략 시 NAVER_MAIL_USER). 네이버는 보낸 주소가 인증 계정과 같아야 합니다.",
-              }),
+              t.Union([
+                t.String({
+                  description:
+                    "보낸 주소 (생략 시 NAVER_MAIL_USER). 네이버는 보낸 주소가 인증 계정과 같아야 합니다.",
+                }),
+                t.Null(),
+              ]),
             ),
           },
           {

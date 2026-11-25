@@ -39,6 +39,9 @@ export function isBlockedPrivateOrInternalHost(
 
   if (
     host === "localhost" ||
+    host === "metadata" ||
+    host === "metadata.google.internal" ||
+    host === "instance-data" ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".localdomain") ||
@@ -46,18 +49,27 @@ export function isBlockedPrivateOrInternalHost(
     host.endsWith(".intranet") ||
     host.endsWith(".corp") ||
     host.endsWith(".lan") ||
+    host.endsWith(".home") ||
     host.endsWith(".home.arpa") ||
+    host.endsWith(".private") ||
     host.endsWith(".svc") ||
     host.endsWith(".cluster.local") ||
+    host.endsWith(".compute.internal") ||
+    host.endsWith(".ec2.internal") ||
+    host.endsWith(".internal.cloudapp.net") ||
     host === "lvh.me" ||
     host.endsWith(".lvh.me") ||
     host === "localtest.me" ||
     host.endsWith(".localtest.me") ||
     host === "vcap.me" ||
     host.endsWith(".vcap.me") ||
+    host === "nip.io" ||
     host.endsWith(".nip.io") ||
+    host === "sslip.io" ||
     host.endsWith(".sslip.io") ||
+    host === "xip.io" ||
     host.endsWith(".xip.io") ||
+    host === "traefik.me" ||
     host.endsWith(".traefik.me")
   ) {
     return true;
@@ -78,11 +90,17 @@ export function isBlockedPrivateOrInternalHost(
       host === "::" ||
       host === "::1" ||
       /^(?:0+:){7}0*1?$/.test(host) ||
-      host.startsWith("fe80:") ||
+      /^fe[89ab][0-9a-f]:/.test(host) ||
+      /^fe[cdef][0-9a-f]:/.test(host) ||
+      /^ff[0-9a-f]{2}:/.test(host) ||
       host.startsWith("fc") ||
       host.startsWith("fd") ||
       host.startsWith("64:ff9b:") ||
-      host.startsWith("2001:db8:")
+      host.startsWith("100::") ||
+      host.startsWith("2001::") ||
+      /^2001:0+:/i.test(host) ||
+      /^2001:0*2:/i.test(host) ||
+      /^2001:0*db8(?::|$)/i.test(host)
     ) {
       return true;
     }

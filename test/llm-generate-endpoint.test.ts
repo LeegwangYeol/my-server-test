@@ -63,4 +63,38 @@ describe("POST /v2/admin/llm/generate — Central Multimodal LLM Gateway", () =>
       expect(res.status).toBe(400);
     }
   });
+
+  it("accepts null optional fields and uppercase DATA: image URIs without 422 validation errors", async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      process.env.LLM_PROVIDER = "gemini";
+      process.env.LLM_API_KEY = "AIzaTestDummyKey123456";
+      globalThis.fetch = (async () =>
+        new Response(
+          'data: {"choices":[{"delta":{"content":"현장 요약 완료"}}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        )) as any;
+
+      const tinyGifBase64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+      const res = await app.handle(
+        post(
+          {
+            prompt: "작업 기록 작성",
+            system: null,
+            imageUrls: [`DATA:image/gif;base64,${tinyGifBase64}`],
+            maxTokens: null,
+            temperature: null,
+            model: null,
+          },
+          { "x-admin-token": TEST_TOKEN },
+        ),
+      );
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as any;
+      expect(data.success).toBe(true);
+      expect(data.imagesUsed).toBe(1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

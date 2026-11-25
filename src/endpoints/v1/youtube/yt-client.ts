@@ -83,7 +83,8 @@ export async function executeYoutubeWithRetry<T>(
 }
 
 /**
- * Formats and handles YouTube API errors without dumping sensitive Gaxios request configs/headers.
+ * Formats and handles YouTube API errors without dumping sensitive Gaxios request configs/headers,
+ * echoing OAuth2 Bearer tokens, or reflecting oversized upstream HTML error pages.
  * Preserves HTTP 429 + Retry-After on upstream rate limits; maps other upstream errors to HTTP 400.
  */
 export function handleYoutubeError(
@@ -97,9 +98,17 @@ export function handleYoutubeError(
     typeof error?.message === "string" && error.message.trim()
       ? error.message.trim()
       : fallbackMessage;
+  const sanitizedMsg =
+    rawMsg
+      .replace(/[\x00-\x1f\x7f]+/g, " ")
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+      .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[REDACTED]")
+      .replace(/([?&]access_token=)[^&\s"']+/gi, "$1[REDACTED]")
+      .trim()
+      .slice(0, 500) || fallbackMessage;
 
   console.error(
-    `[YouTube:${label}] status=${status ?? "ERR"} message=${rawMsg.slice(0, 300)}`,
+    `[YouTube:${label}] status=${status ?? "ERR"} message=${sanitizedMsg.slice(0, 300)}`,
   );
 
   if (status === 429) {
@@ -112,13 +121,13 @@ export function handleYoutubeError(
     set.headers["retry-after"] = String(retrySec);
     return {
       success: false,
-      message: rawMsg,
+      message: sanitizedMsg,
     };
   }
 
   set.status = 400;
   return {
     success: false,
-    message: rawMsg,
+    message: sanitizedMsg,
   };
 }

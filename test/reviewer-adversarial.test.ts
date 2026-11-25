@@ -4754,4 +4754,228 @@ describe("Adversarial Reviewer Verification Suite", () => {
       else process.env.ADMIN_TOKEN = prevAdmin;
     }
   });
+
+  it("VULN-76: UpstashRedisKeyStore reconciles deferred syncKeys after transient cold-start Redis 503 and self-heals on ERR_NO_KEYS_CONFIGURED eviction instead of deadlocking on 429", async () => {
+    const { UpstashRedisKeyStore } = await import(
+      "../lib/llm/key-manager/stores/upstash-redis"
+    );
+    const { RotatingLLMProvider } = await import("../lib/llm/rotating-provider");
+    const origFetch = globalThis.fetch;
+
+    try {
+      let redisUp = false;
+      const redisKeys = new Set<string>();
+      let pipelineCalls = 0;
+
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const u = String(typeof input === "string" ? input : input.url);
+        if (u.includes("mock-upstash-76.local")) {
+          if (!redisUp) {
+            return new Response("Redis Transient 503", { status: 503 });
+          }
+          if (u.endsWith("/pipeline")) {
+            pipelineCalls++;
+            const cmds = JSON.parse(String(init?.body ?? "[]"));
+            for (const c of cmds) {
+              if (c[0] === "DEL" && c[1] === "openrouter:keys:list") {
+                redisKeys.clear();
+              } else if (c[0] === "SADD" && c[1] === "openrouter:keys:list") {
+                for (const id of c.slice(2)) redisKeys.add(id);
+              }
+            }
+            return new Response(
+              JSON.stringify(cmds.map(() => ({ result: "OK" }))),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (u.endsWith("/eval")) {
+            const body = JSON.parse(String(init?.body ?? "[]"));
+            const script = String(body[0] ?? "");
+            if (script.includes("ERR_NO_KEYS_CONFIGURED")) {
+              if (redisKeys.size === 0) {
+                return new Response(
+                  JSON.stringify({ result: [null, "ERR_NO_KEYS_CONFIGURED"] }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              const chosen = Array.from(redisKeys)[0];
+              return new Response(
+                JSON.stringify({ result: [chosen, `${chosen}:1:nonce76`] }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+            return new Response(JSON.stringify({ result: "OK" }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+        }
+        if (u.includes("openrouter.ai")) {
+          return new Response(
+            'data: {"choices":[{"delta":{"content":"Recovered"}}]}\n\ndata: [DONE]\n\n',
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return origFetch(input, init);
+      }) as any;
+
+      const store = new UpstashRedisKeyStore("https://mock-upstash-76.local", "tok-76");
+      const cfgs = [
+        { id: "k-sync-76", apiKey: "sk-76", accountId: "acc-76", tier: 0, weight: 10, maxConcurrency: 5 },
+      ];
+      const provider = new RotatingLLMProvider(
+        store,
+        new Map(cfgs.map((c) => [c.id, c])),
+      );
+
+      // 1. Cold-start ensureSynced() hits transient Redis 503 (1/3 failures, breaker NOT open)
+      await provider.ensureSynced();
+      expect(redisKeys.size).toBe(0);
+
+      // 2. Redis recovers -> next request flushes pendingSyncKeys and succeeds instead of deadlocking on 429
+      redisUp = true;
+      const chunks1: string[] = [];
+      for await (const tk of provider.stream({ messages: [{ role: "user", content: "hi" }] })) {
+        chunks1.push(tk);
+      }
+      expect(chunks1.join("")).toBe("Recovered");
+      expect(redisKeys.has("k-sync-76")).toBe(true);
+      expect(pipelineCalls).toBe(1);
+
+      // 3. Simulate mid-life Redis FLUSHDB wiping `openrouter:keys:list` while warm container stays alive
+      redisKeys.clear();
+      const chunks2: string[] = [];
+      for await (const tk of provider.stream({ messages: [{ role: "user", content: "again" }] })) {
+        chunks2.push(tk);
+      }
+      expect(chunks2.join("")).toBe("Recovered");
+      expect(redisKeys.has("k-sync-76")).toBe(true);
+      expect(pipelineCalls).toBe(2);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("VULN-77: /v2/admin/llm/generate aborts parallel remote streams immediately upon crossing shared 12MB cap, caps output length, and preserves UPSTREAM_CLIENT_ERROR on 502", async () => {
+    const { isValidWidgetIconUrl } = await import("../lib/url-guard");
+    expect(isValidWidgetIconUrl("https://traefik.me/icon.png")).toBe(false);
+    expect(isValidWidgetIconUrl("https://router.home/icon.png")).toBe(false);
+    expect(isValidWidgetIconUrl("https://nas.private/icon.png")).toBe(false);
+
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    const prevProvider = process.env.LLM_PROVIDER;
+    const prevKey = process.env.LLM_API_KEY;
+    const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+    const origFetch = globalThis.fetch;
+
+    try {
+      process.env.ADMIN_TOKEN = "test-admin-v77";
+      process.env.LLM_PROVIDER = "gemini";
+      process.env.LLM_API_KEY = "AIzaMockKey77";
+      delete process.env.OPENROUTER_API_KEYS;
+
+      let totalFetchedStreamChunks = 0;
+      let llmMode: "ok" | "400" = "ok";
+
+      globalThis.fetch = (async (input: any) => {
+        const u = String(typeof input === "string" ? input : input.url);
+        if (u.includes("cdn.example.com/stream-5mb")) {
+          // Each image streams 10 x 512KB async network chunks (5MB < 6MB individual cap; 5 * 5MB = 25MB = 50 chunks total > 12MB shared cap)
+          let emitted = 0;
+          const stream = new ReadableStream<Uint8Array>(
+            {
+              async pull(controller) {
+                await new Promise((r) => setTimeout(r, 2));
+                emitted++;
+                totalFetchedStreamChunks++;
+                const halfMb = new Uint8Array(512 * 1024);
+                if (emitted === 1) {
+                  halfMb.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+                }
+                controller.enqueue(halfMb);
+                if (emitted >= 10) controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          );
+          return new Response(stream, { status: 200, headers: { "content-type": "image/png" } });
+        }
+        if (u.includes("generativelanguage.googleapis.com")) {
+          if (llmMode === "400") {
+            return new Response("Invalid prompt argument", { status: 400, statusText: "Bad Request" });
+          }
+          return new Response(
+            'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n',
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return origFetch(input);
+      }) as any;
+
+      const app = await createApp(true);
+
+      // 1. 5 parallel 5MB streams (50 chunks = 25MB total) abort right after crossing 12MB (<= 32 chunks read instead of all 50) -> 413
+      const res413 = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v77",
+          },
+          body: JSON.stringify({
+            prompt: "5장 병렬 스트림",
+            imageUrls: [1, 2, 3, 4, 5].map((i) => `https://cdn.example.com/stream-5mb?i=${i}`),
+          }),
+        }),
+      );
+      expect(res413.status).toBe(413);
+      expect(totalFetchedStreamChunks).toBeLessThanOrEqual(32);
+
+      // 2. Non-413 upstream 400 client error preserves code: "UPSTREAM_CLIENT_ERROR" on 502
+      llmMode = "400";
+      const res502 = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v77",
+          },
+          body: JSON.stringify({ prompt: "bad prompt" }),
+        }),
+      );
+      expect(res502.status).toBe(502);
+      expect(((await res502.json()) as any).code).toBe("UPSTREAM_CLIENT_ERROR");
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+      if (prevProvider === undefined) delete process.env.LLM_PROVIDER;
+      else process.env.LLM_PROVIDER = prevProvider;
+      if (prevKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = prevKey;
+      if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+      else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+    }
+  });
+
+  it("VULN-78: handleYoutubeError redacts leaked Bearer/ya29 OAuth tokens and bounds oversized upstream error messages to <= 500 chars", async () => {
+    const { handleYoutubeError } = await import(
+      "../src/endpoints/v1/youtube/yt-client"
+    );
+    const set: any = { status: 200, headers: {} };
+    const leakedErr = Object.assign(
+      new Error(
+        `Upstream gateway failed with Authorization: Bearer ya29.a0AfH6SMBxSecretToken999 and ?access_token=ya29.QuerySecret123 ${"X".repeat(2000)}`,
+      ),
+      { code: 401 },
+    );
+
+    const out = handleYoutubeError("channel/info", leakedErr, set, "기본 오류");
+    expect(set.status).toBe(400);
+    expect(out.success).toBe(false);
+    expect(out.message.length).toBeLessThanOrEqual(500);
+    expect(out.message).not.toContain("ya29.a0AfH6SMBxSecretToken999");
+    expect(out.message).not.toContain("ya29.QuerySecret123");
+    expect(out.message).toContain("[REDACTED]");
+  });
 });

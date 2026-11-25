@@ -133,6 +133,8 @@ function inspectRootJsonObject(text: string): {
   rootPropCount: number;
   protoPayloadChars: number;
   structuralWsChars: number;
+  maxKnownPrimaryRawChars: number;
+  maxKnownAuxRawChars: number;
   duplicateValues: Map<string, unknown[]>;
 } {
   const firstSlice = new Map<string, [number, number]>();
@@ -140,6 +142,8 @@ function inspectRootJsonObject(text: string): {
   let rootPropCount = 0;
   let protoPayloadChars = 0;
   let structuralWsChars = 0;
+  let maxKnownPrimaryRawChars = 0;
+  let maxKnownAuxRawChars = 0;
   const len = text.length;
   let i = 0;
 
@@ -171,7 +175,14 @@ function inspectRootJsonObject(text: string): {
 
   skipWs();
   if (i >= len || text.charCodeAt(i) !== 123) {
-    return { rootPropCount: 0, protoPayloadChars: 0, structuralWsChars, duplicateValues };
+    return {
+      rootPropCount: 0,
+      protoPayloadChars: 0,
+      structuralWsChars,
+      maxKnownPrimaryRawChars: 0,
+      maxKnownAuxRawChars: 0,
+      duplicateValues,
+    };
   }
   i++; // enter root '{'
 
@@ -228,6 +239,7 @@ function inspectRootJsonObject(text: string): {
       i++;
     }
     const valEnd = i;
+    const rawValSpan = valEnd - valStart;
 
     let keyName: unknown;
     try {
@@ -242,7 +254,23 @@ function inspectRootJsonObject(text: string): {
       keyName === "constructor" ||
       keyName === "prototype"
     ) {
-      protoPayloadChars += keyEnd - keyStart + (valEnd - valStart);
+      protoPayloadChars += keyEnd - keyStart + rawValSpan;
+    } else if (
+      keyName === "message" ||
+      keyName === "widgetId" ||
+      keyName === "accessToken"
+    ) {
+      if (rawValSpan > maxKnownPrimaryRawChars) {
+        maxKnownPrimaryRawChars = rawValSpan;
+      }
+    } else if (
+      keyName === "threadId" ||
+      keyName === "browserInfo" ||
+      keyName === "search"
+    ) {
+      if (rawValSpan > maxKnownAuxRawChars) {
+        maxKnownAuxRawChars = rawValSpan;
+      }
     }
 
     const prevSlice = firstSlice.get(keyName);
@@ -266,7 +294,14 @@ function inspectRootJsonObject(text: string): {
     }
   }
 
-  return { rootPropCount, protoPayloadChars, structuralWsChars, duplicateValues };
+  return {
+    rootPropCount,
+    protoPayloadChars,
+    structuralWsChars,
+    maxKnownPrimaryRawChars,
+    maxKnownAuxRawChars,
+    duplicateValues,
+  };
 }
 
 export const createApp = async (serverless = false) => {
@@ -595,7 +630,6 @@ export const createApp = async (serverless = false) => {
       if (mediaType === "application/json" || mediaType.endsWith("+json")) {
         const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
         if (!text) return {};
-        const parsed = JSON.parse(text);
         let reqPath = "/";
         try {
           reqPath = normalizePathname(
@@ -608,6 +642,31 @@ export const createApp = async (serverless = false) => {
           reqPath === "/v2/ask" ||
           reqPath === "/v2/widget/create-thread" ||
           reqPath === "/v2/widget/view";
+
+        // Enforce raw wire size bounds on /v2/widget/view & /v2/widget/create-thread
+        // BEFORE JSON.parse to block \uXXXX 6x escape-amplification & malformed JSON bombs
+        if (reqPath === "/v2/widget/view" && text.length > 4000) {
+          throw new Error("PAYLOAD_TOO_LARGE");
+        }
+        if (reqPath === "/v2/widget/create-thread" && text.length > 6000) {
+          throw new Error("PAYLOAD_TOO_LARGE");
+        }
+
+        let parsed: any;
+        try {
+          parsed = JSON.parse(text);
+        } catch (parseErr) {
+          if (isWidgetPublicRoute) {
+            const nonObjLimit = reqPath === "/v2/widget/view" ? 2000 : 4000;
+            if (text.length > nonObjLimit) {
+              throw new Error("PAYLOAD_TOO_LARGE");
+            }
+            // Forward small malformed payload as raw string so /v2/ask & /v2/widget/create-thread
+            // enforce HTTP 403 whitelist guard (and /v2/widget/view returns 400) uniformly
+            return text;
+          }
+          throw parseErr;
+        }
 
         if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
           const nonObjLimit = reqPath === "/v2/widget/view" ? 2000 : 4000;
@@ -639,13 +698,27 @@ export const createApp = async (serverless = false) => {
           delete (parsed as Record<string, unknown>)["__proto__"];
         }
         if (isWidgetPublicRoute) {
-          const { rootPropCount, protoPayloadChars, structuralWsChars, duplicateValues } =
-            inspectRootJsonObject(text);
+          const {
+            rootPropCount,
+            protoPayloadChars,
+            structuralWsChars,
+            maxKnownPrimaryRawChars,
+            maxKnownAuxRawChars,
+            duplicateValues,
+          } = inspectRootJsonObject(text);
           const maxRootProps = reqPath === "/v2/ask" ? 32 : 12;
+          const primaryRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16_000;
+          const auxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 6_000;
+          const askMsgHandlesLimit =
+            reqPath === "/v2/ask" &&
+            typeof (parsed as Record<string, unknown>).message === "string" &&
+            ((parsed as Record<string, unknown>).message as string).length > 4000;
           if (
             rootPropCount > maxRootProps ||
             protoPayloadChars > protoLimit ||
-            structuralWsChars > 2000
+            structuralWsChars > 2000 ||
+            (!askMsgHandlesLimit && maxKnownPrimaryRawChars > primaryRawLimit) ||
+            maxKnownAuxRawChars > auxRawLimit
           ) {
             throw new Error("PAYLOAD_TOO_LARGE");
           }
@@ -701,6 +774,15 @@ export const createApp = async (serverless = false) => {
           reqFormPath === "/v2/widget/view";
         const maxFormPairs = reqFormPath === "/v2/ask" ? 32 : 12;
         if (isPublicWidgetForm) {
+          const maxRawFormChars =
+            reqFormPath === "/v2/widget/view"
+              ? 2500
+              : reqFormPath === "/v2/widget/create-thread"
+                ? 4500
+                : 16_384;
+          if (text.length > maxRawFormChars) {
+            throw new Error("PAYLOAD_TOO_LARGE");
+          }
           let ampersands = 0;
           for (let idx = 0; idx < text.length; idx++) {
             if (text.charCodeAt(idx) === 38) {
