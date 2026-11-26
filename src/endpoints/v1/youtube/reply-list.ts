@@ -140,15 +140,18 @@ export const v1ReplyList = (app: any) => {
           error: "Access Token이 필요합니다.",
         }),
         maxResults: t.Optional(
-          t.Union([t.String(), t.Number()], {
+          t.Union([t.String(), t.Number(), t.Null()], {
             description: "한 페이지당 최대 결과 수 (1-100)",
             error: "maxResults는 1에서 100 사이의 값이어야 합니다.",
           }),
         ),
         pageToken: t.Optional(
-          t.String({
-            description: "Page token for pagination",
-          }),
+          t.Union([
+            t.String({
+              description: "Page token for pagination",
+            }),
+            t.Null(),
+          ]),
         ),
       }),
       response: {

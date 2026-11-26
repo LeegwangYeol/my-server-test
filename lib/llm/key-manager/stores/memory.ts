@@ -450,6 +450,29 @@ export class MemoryKeyStore implements IKeyStore {
   }
 
   /**
+   * Returns a pruned snapshot of live non-expired ZSET leases per keyId so
+   * UpstashRedisKeyStore can reconcile fail-open in-flight leases upon Redis recovery.
+   */
+  public getActiveLeasesSnapshot(): Map<string, Array<{ token: string; expireAt: number }>> {
+    const now = this.now();
+    this.pruneAllExpiredLeases(now);
+    const snapshot = new Map<string, Array<{ token: string; expireAt: number }>>();
+    for (const [keyId, leaseMap] of this.leases.entries()) {
+      if (leaseMap.size === 0) continue;
+      const entries: Array<{ token: string; expireAt: number }> = [];
+      for (const [token, expireAt] of leaseMap.entries()) {
+        if (expireAt > now) {
+          entries.push({ token, expireAt });
+        }
+      }
+      if (entries.length > 0) {
+        snapshot.set(keyId, entries);
+      }
+    }
+    return snapshot;
+  }
+
+  /**
    * Retrieves operational metrics for a specific key.
    */
   public async getKeyMetrics(keyId: string): Promise<KeyMetrics> {

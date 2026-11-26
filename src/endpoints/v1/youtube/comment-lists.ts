@@ -118,24 +118,27 @@ export const v1CommentList = (app: any) => {
           error: "Access Token is required",
         }),
         maxResults: t.Optional(
-          t.Union([t.String(), t.Number()], {
+          t.Union([t.String(), t.Number(), t.Null()], {
             description: "Maximum results per page (0-100)",
             error: "maxResults must be between 0 and 100",
           }),
         ),
         pageToken: t.Optional(
-          t.String({
-            description: "Page token for pagination",
-          }),
+          t.Union([
+            t.String({
+              description: "Page token for pagination",
+            }),
+            t.Null(),
+          ]),
         ),
         textFormat: t.Optional(
-          t.Union([t.Literal("html"), t.Literal("plainText")], {
+          t.Union([t.Literal("html"), t.Literal("plainText"), t.Null()], {
             description: "Comment text format (html or plainText)",
             error: "textFormat must be either 'html' or 'plainText'",
           }),
         ),
         order: t.Optional(
-          t.Union([t.Literal("time"), t.Literal("relevance")], {
+          t.Union([t.Literal("time"), t.Literal("relevance"), t.Null()], {
             description: "Comment ordering (time or relevance)",
             error: "order must be either 'time' or 'relevance'",
           }),

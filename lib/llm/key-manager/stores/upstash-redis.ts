@@ -45,6 +45,8 @@ export class UpstashRedisKeyStore implements IKeyStore {
   // Storage circuit breaker state
   private redisConsecutiveFailures = 0;
   private storageBreakerOpenUntil = 0;
+  private needsL1Reconcile = false;
+  private inflightL1Reconcile: Promise<void> | null = null;
   private inflightExhaustionFlush: Promise<void> | null = null;
   private inflightSyncFlush: Promise<void> | null = null;
   private lastConfiguredKeys: KeyConfig[] = [];
@@ -66,6 +68,18 @@ export class UpstashRedisKeyStore implements IKeyStore {
     string,
     { sibling402Ids: string[]; accountId?: string }
   >();
+  /**
+   * Temporary 429 / 5xx cooldowns recorded in L1 while Redis was unreachable or
+   * breaker-open, reconciled via RELEASE_KEY_LUA upon recovery so Redis never
+   * immediately re-hammers keys still inside an active Retry-After window.
+   */
+  private readonly pendingCooldownReconciliations = new Set<string>();
+  /**
+   * Key IDs that allocated an L1 lease directly via `memoryFallback.reserveKey`
+   * during a Redis outage/breaker-open window (never set by `mirrorReservation`),
+   * reconciled in the single `flushPendingExhaustionsToRedis` pipeline upon recovery.
+   */
+  private readonly pendingFailOpenLeaseKeys = new Set<string>();
 
   constructor(
     urlOrConfig: string | UpstashRedisConfig,
@@ -116,6 +130,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
     await this.memoryFallback.syncKeys(keys);
 
     if (this.isStorageBreakerOpen()) {
+      this.needsL1Reconcile = true;
       return;
     }
 
@@ -123,6 +138,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
       await this.flushPendingSyncToRedis();
       this.recordSuccess();
     } catch (err: any) {
+      this.needsL1Reconcile = true;
       this.recordFailure(err);
       console.warn('[KeyStore:Upstash] Redis syncKeys degraded to in-memory:', err?.message || err);
     }
@@ -144,12 +160,18 @@ export class UpstashRedisKeyStore implements IKeyStore {
     }
 
     if (this.isStorageBreakerOpen()) {
-      return this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
+      this.needsL1Reconcile = true;
+      const fbRes = await this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
+      if (fbRes?.keyId) {
+        this.pendingFailOpenLeaseKeys.add(fbRes.keyId);
+      }
+      return fbRes;
     }
 
     try {
       if (this.pendingSyncKeys !== null) {
         await this.flushPendingSyncToRedis();
+        await this.reconcileL1StatesToRedis();
       }
       await this.flushPendingExhaustionsToRedis();
 
@@ -193,8 +215,13 @@ export class UpstashRedisKeyStore implements IKeyStore {
 
       return { keyId, leaseToken };
     } catch (err) {
+      this.needsL1Reconcile = true;
       this.recordFailure(err);
-      return this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
+      const fbRes = await this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
+      if (fbRes?.keyId) {
+        this.pendingFailOpenLeaseKeys.add(fbRes.keyId);
+      }
+      return fbRes;
     }
   }
 
@@ -203,6 +230,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
    */
   public async acknowledgeHandshake(keyId: string, leaseToken: string): Promise<boolean> {
     if (this.isStorageBreakerOpen()) {
+      this.needsL1Reconcile = true;
       return this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
     }
 
@@ -218,6 +246,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
       await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
       return res === 'GRADUATED_ACTIVE';
     } catch (err) {
+      this.needsL1Reconcile = true;
       this.recordFailure(err);
       return this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
     }
@@ -250,6 +279,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
     if (this.isStorageBreakerOpen()) {
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
+      this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
       return;
     }
 
@@ -275,6 +305,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
       this.recordFailure(err);
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
+      this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
     }
   }
 
@@ -364,6 +395,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
     const accountId = targetBefore?.accountId;
     const sibling402Ids: string[] = [];
     this.pendingPermanentExhaustions.delete(keyId);
+    this.pendingCooldownReconciliations.delete(keyId);
     if (accountId) {
       for (const st of statesBefore) {
         if (st.accountId === accountId) {
@@ -377,6 +409,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
             st.lastStatusCode === 402
           ) {
             sibling402Ids.push(st.id);
+            this.pendingCooldownReconciliations.delete(st.id);
           }
         }
       }
@@ -397,43 +430,103 @@ export class UpstashRedisKeyStore implements IKeyStore {
   // --- Internal Fail-Open Circuit Breaker & HTTP Transport ---
 
   private async reconcileL1StatesToRedis(): Promise<void> {
-    const states = await this.memoryFallback.getAllStates();
-    const pipeline: any[][] = [];
-    const brokenAccounts = new Set<string>();
-    for (const st of states) {
-      if (st.status === 'EXHAUSTED') {
-        pipeline.push([
-          'HSET',
-          `openrouter:key:${st.id}`,
-          'state',
-          'EXHAUSTED',
-          'last_error_code',
-          String(st.lastStatusCode ?? 402),
-          'last_error_message',
-          (st.lastErrorMessage ?? 'Exhausted').slice(0, 200),
-        ]);
-        if (st.lastStatusCode === 402 && st.accountId && !brokenAccounts.has(st.accountId)) {
-          brokenAccounts.add(st.accountId);
-          pipeline.push(['SET', `openrouter:account:${st.accountId}:broken`, '1', 'EX', '86400']);
+    if (this.inflightL1Reconcile) {
+      return this.inflightL1Reconcile;
+    }
+    const runReconcile = (async () => {
+      const now = Date.now();
+      const states = await this.memoryFallback.getAllStates();
+      const activeLeases = this.memoryFallback.getActiveLeasesSnapshot();
+      const pipeline: any[][] = [];
+      const brokenAccounts = new Set<string>();
+      for (const st of states) {
+        if (this.pendingPermanentExhaustions.has(st.id)) {
+          // Will be flushed with full sibling handling in flushPendingExhaustionsToRedis()
+          continue;
         }
-      } else if (
-        (st.status === 'RATE_LIMITED' || st.status === 'TRANSIENT_BACKOFF') &&
-        Number.isFinite(st.cooldownUntil) &&
-        st.cooldownUntil > Date.now()
-      ) {
-        pipeline.push([
-          'HSET',
-          `openrouter:key:${st.id}`,
-          'state',
-          st.status,
-          'cooldown_until',
-          String(Math.floor(st.cooldownUntil)),
-        ]);
+        if (st.status === 'EXHAUSTED') {
+          pipeline.push([
+            'HSET',
+            `openrouter:key:${st.id}`,
+            'state',
+            'EXHAUSTED',
+            'last_error_code',
+            String(st.lastStatusCode ?? 402),
+            'last_error_message',
+            (st.lastErrorMessage ?? 'Exhausted').slice(0, 200),
+          ]);
+          if (st.lastStatusCode === 402 && st.accountId && !brokenAccounts.has(st.accountId)) {
+            brokenAccounts.add(st.accountId);
+            pipeline.push(['SET', `openrouter:account:${st.accountId}:broken`, '1', 'EX', '86400']);
+          }
+        } else if (
+          (st.status === 'RATE_LIMITED' || st.status === 'TRANSIENT_BACKOFF') &&
+          Number.isFinite(st.cooldownUntil) &&
+          st.cooldownUntil > now
+        ) {
+          pipeline.push([
+            'HSET',
+            `openrouter:key:${st.id}`,
+            'state',
+            st.status,
+            'cooldown_until',
+            String(Math.floor(st.cooldownUntil)),
+            'consecutive_429s',
+            String(Math.max(0, Math.floor(st.consecutive429s || 0))),
+            'consecutive_failures',
+            String(Math.max(0, Math.floor(st.consecutiveFailures || 0))),
+          ]);
+        } else if (st.status === 'WARMUP') {
+          const warmupFields: string[] = ['state', 'WARMUP'];
+          if (st.canaryToken) {
+            warmupFields.push('canary_token', st.canaryToken);
+          }
+          pipeline.push(['HSET', `openrouter:key:${st.id}`, ...warmupFields]);
+        }
+      }
+      for (const [keyId, entries] of activeLeases.entries()) {
+        const zaddArgs: Array<string | number> = [];
+        for (const entry of entries) {
+          if (entry.expireAt > now) {
+            zaddArgs.push(Math.floor(entry.expireAt), entry.token);
+          }
+        }
+        if (zaddArgs.length > 0) {
+          pipeline.push(['ZADD', `openrouter:key:${keyId}:leases`, ...zaddArgs]);
+        }
+      }
+      if (pipeline.length > 0) {
+        await this.execPipeline(pipeline);
+      }
+      this.needsL1Reconcile = false;
+    })().finally(() => {
+      if (this.inflightL1Reconcile === runReconcile) {
+        this.inflightL1Reconcile = null;
+      }
+    });
+    this.inflightL1Reconcile = runReconcile;
+    return runReconcile;
+  }
+
+  private async reconcileLiveLeasesToRedis(): Promise<void> {
+    const now = Date.now();
+    const activeLeases = this.memoryFallback.getActiveLeasesSnapshot();
+    const pipeline: any[][] = [];
+    for (const [keyId, entries] of activeLeases.entries()) {
+      const zaddArgs: Array<string | number> = [];
+      for (const entry of entries) {
+        if (entry.expireAt > now) {
+          zaddArgs.push(Math.floor(entry.expireAt), entry.token);
+        }
+      }
+      if (zaddArgs.length > 0) {
+        pipeline.push(['ZADD', `openrouter:key:${keyId}:leases`, ...zaddArgs]);
       }
     }
     if (pipeline.length > 0) {
       await this.execPipeline(pipeline);
     }
+    this.needsL1Reconcile = false;
   }
 
   private async flushPendingSyncToRedis(): Promise<void> {
@@ -505,6 +598,12 @@ export class UpstashRedisKeyStore implements IKeyStore {
     return runSync;
   }
 
+  private queueCooldownReconciliationIfNeeded(keyId: string, statusCode: number): void {
+    if (statusCode === 429 || statusCode >= 500 || statusCode === 408) {
+      this.pendingCooldownReconciliations.add(keyId);
+    }
+  }
+
   private async queuePermanentExhaustionIfNeeded(
     keyId: string,
     statusCode: number,
@@ -514,6 +613,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
       return;
     }
     this.pendingActiveResets.delete(keyId);
+    this.pendingCooldownReconciliations.delete(keyId);
     const states = await this.memoryFallback.getAllStates();
     const memState = states.find((s) => s.id === keyId);
     if (statusCode === 402 && memState?.accountId) {
@@ -545,7 +645,12 @@ export class UpstashRedisKeyStore implements IKeyStore {
   }
 
   private async flushPendingExhaustionsToRedis(): Promise<void> {
-    if (this.pendingPermanentExhaustions.size === 0 && this.pendingActiveResets.size === 0) {
+    if (
+      this.pendingPermanentExhaustions.size === 0 &&
+      this.pendingActiveResets.size === 0 &&
+      this.pendingCooldownReconciliations.size === 0 &&
+      this.pendingFailOpenLeaseKeys.size === 0
+    ) {
       return;
     }
     if (this.inflightExhaustionFlush) {
@@ -555,11 +660,38 @@ export class UpstashRedisKeyStore implements IKeyStore {
     const runFlush = (async () => {
       const snapshotResets = new Map(this.pendingActiveResets);
       const snapshot = new Map(this.pendingPermanentExhaustions);
-      if (snapshot.size === 0 && snapshotResets.size === 0) return;
+      const snapshotCooldowns = new Set(this.pendingCooldownReconciliations);
+      const snapshotLeaseKeys = new Set(this.pendingFailOpenLeaseKeys);
+      if (
+        snapshot.size === 0 &&
+        snapshotResets.size === 0 &&
+        snapshotCooldowns.size === 0 &&
+        snapshotLeaseKeys.size === 0
+      ) {
+        return;
+      }
 
       const states = await this.memoryFallback.getAllStates();
       const stateMap = new Map(states.map((s) => [s.id, s]));
       const pipeline: any[][] = [];
+
+      if (snapshotLeaseKeys.size > 0) {
+        const nowLeaseMs = Date.now();
+        const activeLeases = this.memoryFallback.getActiveLeasesSnapshot();
+        for (const leaseKeyId of snapshotLeaseKeys) {
+          const entries = activeLeases.get(leaseKeyId);
+          if (!entries || entries.length === 0) continue;
+          const zaddArgs: Array<string | number> = [];
+          for (const entry of entries) {
+            if (entry.expireAt > nowLeaseMs) {
+              zaddArgs.push(Math.floor(entry.expireAt), entry.token);
+            }
+          }
+          if (zaddArgs.length > 0) {
+            pipeline.push(['ZADD', `openrouter:key:${leaseKeyId}:leases`, ...zaddArgs]);
+          }
+        }
+      }
 
       // 1. Flush pending operator resets for keys that remain non-EXHAUSTED in L1
       const clearedAccounts = new Set<string>();
@@ -661,6 +793,32 @@ export class UpstashRedisKeyStore implements IKeyStore {
         await this.execPipeline(pipeline);
       }
 
+      // 3. Reconcile unexpired L1 429 / 5xx cooldowns via RELEASE_KEY_LUA so EXHAUSTED/DISABLED keys in Redis are never overwritten
+      const nowMs = Date.now();
+      for (const cdKeyId of snapshotCooldowns) {
+        const st = stateMap.get(cdKeyId);
+        if (
+          st &&
+          (st.status === 'RATE_LIMITED' || st.status === 'TRANSIENT_BACKOFF') &&
+          Number.isFinite(st.cooldownUntil) &&
+          st.cooldownUntil > nowMs
+        ) {
+          const remainMs = Math.max(1000, Math.floor(st.cooldownUntil - nowMs));
+          const syncStatus = st.status === 'RATE_LIMITED' ? 429 : (st.lastStatusCode ?? 503);
+          await this.evalLua(
+            RELEASE_KEY_LUA,
+            [`openrouter:key:${cdKeyId}`],
+            [
+              `reconcile:${cdKeyId}:${nowMs}`,
+              syncStatus,
+              remainMs,
+              (st.lastErrorMessage ?? 'Reconciled L1 cooldown').slice(0, 200),
+            ]
+          );
+        }
+        this.pendingCooldownReconciliations.delete(cdKeyId);
+      }
+
       // Only delete entries whose exact reference was included in this snapshot,
       // preserving any new resets or permanent revocations/402s queued concurrently mid-flight.
       for (const [resetKeyId, flushedReset] of snapshotResets.entries()) {
@@ -673,6 +831,10 @@ export class UpstashRedisKeyStore implements IKeyStore {
           this.pendingPermanentExhaustions.delete(keyId);
         }
       }
+      for (const leaseKeyId of snapshotLeaseKeys) {
+        this.pendingFailOpenLeaseKeys.delete(leaseKeyId);
+      }
+      this.needsL1Reconcile = false;
     })().finally(() => {
       if (this.inflightExhaustionFlush === runFlush) {
         this.inflightExhaustionFlush = null;
@@ -719,6 +881,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
     });
 
     if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
       throw new Error(`Upstash HTTP ${res.status}: ${res.statusText}`);
     }
 
@@ -741,6 +904,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
     });
 
     if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
       throw new Error(`Upstash HTTP ${res.status}: ${res.statusText}`);
     }
 
@@ -764,6 +928,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
     });
 
     if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
       throw new Error(`Upstash HTTP ${res.status}: ${res.statusText}`);
     }
 

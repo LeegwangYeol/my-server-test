@@ -224,15 +224,18 @@ export const v1VideoList = (app: any) => {
           error: "Access Token이 필요합니다.",
         }),
         maxResults: t.Optional(
-          t.Union([t.String(), t.Number()], {
+          t.Union([t.String(), t.Number(), t.Null()], {
             description: "한 페이지당 최대 결과 수 (0-50)",
             error: "최대 페이지 결과수는 0 에서 50 사이입니다.",
           }),
         ),
         pageToken: t.Optional(
-          t.String({
-            description: "Page token for pagination",
-          }),
+          t.Union([
+            t.String({
+              description: "Page token for pagination",
+            }),
+            t.Null(),
+          ]),
         ),
       }),
       response: {

@@ -72,6 +72,36 @@ function extractMediaType(rawContentType?: string | null): string {
     .toLowerCase();
 }
 
+function isAuthorizedAdminRequest(normPath: string, request: Request): boolean {
+  const xAdminToken = (request.headers.get("x-admin-token") || "").trim();
+  const rawBearer = (request.headers.get("authorization") || "").trim();
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(rawBearer);
+  const token =
+    normPath === "/v2/admin/llm/generate"
+      ? xAdminToken || (bearerMatch ? bearerMatch[1].trim() : "")
+      : xAdminToken;
+  if (!token) return false;
+
+  if (normPath === "/v2/admin/mail/send") {
+    const mailToken = process.env.MAIL_SEND_TOKEN?.trim();
+    const adminToken = process.env.ADMIN_TOKEN?.trim();
+    return (
+      (!!mailToken && timingSafeMatch(token, mailToken)) ||
+      (!!adminToken && timingSafeMatch(token, adminToken))
+    );
+  }
+  if (normPath === "/v2/admin/llm/generate") {
+    const genToken = process.env.LLM_GENERATE_TOKEN?.trim();
+    const adminToken = process.env.ADMIN_TOKEN?.trim();
+    return (
+      (!!genToken && timingSafeMatch(token, genToken)) ||
+      (!!adminToken && timingSafeMatch(token, adminToken))
+    );
+  }
+  const adminToken = process.env.ADMIN_TOKEN?.trim();
+  return !!adminToken && timingSafeMatch(token, adminToken);
+}
+
 async function readBoundedBodyBytes(
   request: Request,
   maxBytes: number,
@@ -596,7 +626,12 @@ export const createApp = async (serverless = false) => {
             headers: { "content-type": rawCt },
           }).formData();
           const parsed: Record<string, unknown> = {};
+          let multipartFieldCount = 0;
           fd.forEach((value, key) => {
+            multipartFieldCount++;
+            if (multipartFieldCount > 32) {
+              throw new Error("PAYLOAD_TOO_LARGE_2MB");
+            }
             if (
               key === "__proto__" ||
               key === "constructor" ||
@@ -606,7 +641,11 @@ export const createApp = async (serverless = false) => {
             }
             if (Object.prototype.hasOwnProperty.call(parsed, key)) {
               const prev = parsed[key];
-              parsed[key] = Array.isArray(prev) ? [...prev, value] : [prev, value];
+              if (Array.isArray(prev)) {
+                prev.push(value);
+              } else {
+                parsed[key] = [prev, value];
+              }
             } else {
               parsed[key] = value;
             }
@@ -642,6 +681,14 @@ export const createApp = async (serverless = false) => {
           reqPath === "/v2/ask" ||
           reqPath === "/v2/widget/create-thread" ||
           reqPath === "/v2/widget/view";
+
+        // Skip expensive JSON parsing on unauthenticated /v2/admin/* requests (after 1MB ceiling check)
+        if (
+          reqPath.startsWith("/v2/admin/") &&
+          !isAuthorizedAdminRequest(reqPath, request)
+        ) {
+          return {};
+        }
 
         // Enforce raw wire size bounds on /v2/widget/view & /v2/widget/create-thread
         // BEFORE JSON.parse to block \uXXXX 6x escape-amplification & malformed JSON bombs
@@ -768,11 +815,21 @@ export const createApp = async (serverless = false) => {
         } catch {
           reqFormPath = "/";
         }
+        if (
+          reqFormPath.startsWith("/v2/admin/") &&
+          !isAuthorizedAdminRequest(reqFormPath, request)
+        ) {
+          return {};
+        }
         const isPublicWidgetForm =
           reqFormPath === "/v2/ask" ||
           reqFormPath === "/v2/widget/create-thread" ||
           reqFormPath === "/v2/widget/view";
-        const maxFormPairs = reqFormPath === "/v2/ask" ? 32 : 12;
+        const maxFormPairs = isPublicWidgetForm
+          ? reqFormPath === "/v2/ask"
+            ? 32
+            : 12
+          : 256;
         if (isPublicWidgetForm) {
           const maxRawFormChars =
             reqFormPath === "/v2/widget/view"
@@ -783,13 +840,13 @@ export const createApp = async (serverless = false) => {
           if (text.length > maxRawFormChars) {
             throw new Error("PAYLOAD_TOO_LARGE");
           }
-          let ampersands = 0;
-          for (let idx = 0; idx < text.length; idx++) {
-            if (text.charCodeAt(idx) === 38) {
-              ampersands++;
-              if (ampersands > maxFormPairs) {
-                throw new Error("PAYLOAD_TOO_LARGE");
-              }
+        }
+        let ampersands = 0;
+        for (let idx = 0; idx < text.length; idx++) {
+          if (text.charCodeAt(idx) === 38) {
+            ampersands++;
+            if (ampersands > maxFormPairs) {
+              throw new Error("PAYLOAD_TOO_LARGE");
             }
           }
         }
@@ -798,7 +855,7 @@ export const createApp = async (serverless = false) => {
         const safeObj: Record<string, string | string[]> = {};
         for (const [k, v] of new URLSearchParams(text)) {
           pairCount++;
-          if (isPublicWidgetForm && pairCount > maxFormPairs) {
+          if (pairCount > maxFormPairs) {
             throw new Error("PAYLOAD_TOO_LARGE");
           }
           if (k === "__proto__" || k === "constructor" || k === "prototype") {
@@ -813,7 +870,11 @@ export const createApp = async (serverless = false) => {
           }
           if (Object.prototype.hasOwnProperty.call(safeObj, k)) {
             const prev = safeObj[k];
-            safeObj[k] = Array.isArray(prev) ? [...prev, v] : [prev, v];
+            if (Array.isArray(prev)) {
+              prev.push(v);
+            } else {
+              safeObj[k] = [prev, v];
+            }
           } else {
             safeObj[k] = v;
           }

@@ -2,7 +2,12 @@ import { t } from "elysia";
 import net from "net";
 import type { ChatContentPart, ChatMessage } from "../../../lib/llm";
 import { createRotatingOrConfiguredProvider } from "../../../lib/llm/factory";
-import { timingSafeMatch } from "./widget-endpoints";
+import { redactUpstreamLlmError, timingSafeMatch } from "./widget-endpoints";
+
+function toWellFormedString(raw: string): string {
+  const fn = (raw as unknown as { toWellFormed?: () => string }).toWellFormed;
+  return typeof fn === "function" ? fn.call(raw) : raw;
+}
 
 const MAX_SYSTEM_CHARS = 20_000;
 const MAX_PROMPT_CHARS = 30_000;
@@ -21,9 +26,13 @@ const BLOCKED_EXACT_HOSTS = new Set([
   "localtest.me",
   "vcap.me",
   "traefik.me",
+  "localho.st",
+  "lacolhost.com",
   "nip.io",
   "sslip.io",
   "xip.io",
+  "rbndr.us",
+  "1u.ms",
 ]);
 
 const BLOCKED_HOST_SUFFIXES = [
@@ -49,6 +58,10 @@ const BLOCKED_HOST_SUFFIXES = [
   ".localtest.me",
   ".vcap.me",
   ".traefik.me",
+  ".localho.st",
+  ".lacolhost.com",
+  ".rbndr.us",
+  ".1u.ms",
 ];
 
 function isPrivateOrReservedIpv4(ip: string): boolean {
@@ -282,11 +295,20 @@ async function fetchRemoteImageDataUri(
   }
 
   const deadline = createCombinedDeadlineSignal(8_000, clientSignal);
-  const onBudgetAbort = () => {
-    /* handled via Promise.race / sharedBudget.exceeded */
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let accountedBytes = 0;
+  const rollbackAccountedBytes = () => {
+    if (sharedBudget && accountedBytes > 0 && !sharedBudget.exceeded) {
+      sharedBudget.totalBytes = Math.max(0, sharedBudget.totalBytes - accountedBytes);
+      accountedBytes = 0;
+    }
   };
+  const onAbortCancelReader = () => {
+    void activeReader?.cancel().catch(() => {});
+  };
+  deadline.signal.addEventListener("abort", onAbortCancelReader, { once: true });
   if (sharedBudget) {
-    sharedBudget.signal.addEventListener("abort", onBudgetAbort, { once: true });
+    sharedBudget.signal.addEventListener("abort", onAbortCancelReader, { once: true });
   }
   try {
     const anySignalFn = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
@@ -312,6 +334,10 @@ async function fetchRemoteImageDataUri(
       return { ok: false, fatal: false, error: "empty image body" };
     }
     const reader = resp.body.getReader();
+    activeReader = reader;
+    if (deadline.signal.aborted || sharedBudget?.signal.aborted) {
+      onAbortCancelReader();
+    }
     const chunks: Uint8Array[] = [];
     let total = 0;
     let headerChecked = false;
@@ -321,20 +347,44 @@ async function fetchRemoteImageDataUri(
           await reader.cancel().catch(() => {});
           return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
         }
+        if (deadline.signal.aborted) {
+          rollbackAccountedBytes();
+          await reader.cancel().catch(() => {});
+          return {
+            ok: false,
+            fatal: false,
+            error: deadline.isTimedOut()
+              ? "remote image timed out after 8000ms"
+              : "client aborted request",
+          };
+        }
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          if (sharedBudget?.exceeded) {
+            return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
+          }
+          if (deadline.signal.aborted) {
+            rollbackAccountedBytes();
+            return {
+              ok: false,
+              fatal: false,
+              error: deadline.isTimedOut()
+                ? "remote image timed out after 8000ms"
+                : "client aborted request",
+            };
+          }
+          break;
+        }
         if (value && value.byteLength > 0) {
           total += value.byteLength;
           if (total > MAX_REMOTE_IMAGE_BYTES) {
-            // Reclaim any bytes we has not yet committed or roll back partial count if single image exceeded 6MB
-            if (sharedBudget) {
-              sharedBudget.totalBytes -= total - value.byteLength;
-            }
+            rollbackAccountedBytes();
             await reader.cancel().catch(() => {});
             return { ok: false, fatal: false, error: "remote image stream exceeded 6MB limit" };
           }
           if (sharedBudget) {
             sharedBudget.totalBytes += value.byteLength;
+            accountedBytes += value.byteLength;
             if (sharedBudget.totalBytes > MAX_TOTAL_IMAGE_BYTES) {
               sharedBudget.exceeded = true;
               sharedBudget.abortAll();
@@ -352,9 +402,7 @@ async function fetchRemoteImageDataUri(
             headerChecked = true;
             const head = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
             if (!sniffImageMime(head)) {
-              if (sharedBudget) {
-                sharedBudget.totalBytes -= total;
-              }
+              rollbackAccountedBytes();
               await reader.cancel().catch(() => {});
               return {
                 ok: false,
@@ -366,6 +414,7 @@ async function fetchRemoteImageDataUri(
         }
       }
     } finally {
+      activeReader = null;
       try {
         reader.releaseLock();
       } catch {
@@ -375,9 +424,7 @@ async function fetchRemoteImageDataUri(
     const merged = Buffer.concat(chunks);
     const mime = sniffImageMime(merged);
     if (!mime) {
-      if (sharedBudget) {
-        sharedBudget.totalBytes -= total;
-      }
+      rollbackAccountedBytes();
       return { ok: false, fatal: false, error: "remote file is not a supported image (jpeg/png/webp/gif)" };
     }
     return {
@@ -389,11 +436,13 @@ async function fetchRemoteImageDataUri(
     if (sharedBudget?.exceeded) {
       return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
     }
+    rollbackAccountedBytes();
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, fatal: false, error: msg };
   } finally {
+    deadline.signal.removeEventListener("abort", onAbortCancelReader);
     if (sharedBudget) {
-      sharedBudget.signal.removeEventListener("abort", onBudgetAbort);
+      sharedBudget.signal.removeEventListener("abort", onAbortCancelReader);
     }
     deadline.cleanup();
   }
@@ -455,7 +504,10 @@ export const v2LlmEndpoints = async (app: any) => {
           return { success: false, error: "unauthorized" };
         }
 
-        const prompt = typeof body?.prompt === "string" ? body.prompt.replace(/\x00+/g, "").trim() : "";
+        const prompt =
+          typeof body?.prompt === "string"
+            ? toWellFormedString(body.prompt).replace(/\x00+/g, "").trim()
+            : "";
         if (!prompt) {
           set.status = 400;
           return { success: false, error: "prompt required" };
@@ -466,7 +518,9 @@ export const v2LlmEndpoints = async (app: any) => {
         }
 
         const system =
-          typeof body?.system === "string" ? body.system.replace(/\x00+/g, "").trim() : "";
+          typeof body?.system === "string"
+            ? toWellFormedString(body.system).replace(/\x00+/g, "").trim()
+            : "";
         if (system.length > MAX_SYSTEM_CHARS) {
           set.status = 400;
           return { success: false, error: `system exceeds maximum length of ${MAX_SYSTEM_CHARS} characters` };
@@ -519,7 +573,9 @@ export const v2LlmEndpoints = async (app: any) => {
         try {
           provider = createRotatingOrConfiguredProvider();
         } catch (cfgErr) {
-          const msg = cfgErr instanceof Error ? cfgErr.message : String(cfgErr);
+          const msg = redactUpstreamLlmError(
+            cfgErr instanceof Error ? cfgErr.message : String(cfgErr),
+          );
           set.status = 500;
           return { success: false, error: `[LLM configuration error] ${msg}` };
         }
@@ -615,7 +671,15 @@ export const v2LlmEndpoints = async (app: any) => {
           messages.push({ role: "user", content: prompt });
         }
 
-        const llmDeadline = createCombinedDeadlineSignal(35_000, request?.signal);
+        const rawGenTimeout = Number.parseInt(
+          process.env.LLM_GENERATE_TIMEOUT_MS?.trim() ?? "35000",
+          10,
+        );
+        const llmTimeoutMs =
+          Number.isInteger(rawGenTimeout) && rawGenTimeout >= 50 && rawGenTimeout <= 55_000
+            ? rawGenTimeout
+            : 35_000;
+        const llmDeadline = createCombinedDeadlineSignal(llmTimeoutMs, request?.signal);
         try {
           const chunks: string[] = [];
           let totalChars = 0;
@@ -637,6 +701,17 @@ export const v2LlmEndpoints = async (app: any) => {
               if (totalChars >= MAX_GENERATED_TEXT_CHARS) break;
             }
           }
+          if (request?.signal?.aborted) {
+            set.status = 499;
+            return { success: false, error: "Client aborted request." };
+          }
+          if (llmDeadline.isTimedOut()) {
+            set.status = 504;
+            return {
+              success: false,
+              error: `LLM generation timed out after ${llmTimeoutMs}ms`,
+            };
+          }
           const text = chunks.join("").trim();
           if (!text) {
             set.status = 502;
@@ -649,7 +724,8 @@ export const v2LlmEndpoints = async (app: any) => {
             imagesUsed: loadedImages,
           };
         } catch (err: any) {
-          const message = err instanceof Error ? err.message : String(err);
+          const rawMessage = err instanceof Error ? err.message : String(err);
+          const message = redactUpstreamLlmError(rawMessage);
 
           if (
             request?.signal?.aborted ||
@@ -708,7 +784,7 @@ export const v2LlmEndpoints = async (app: any) => {
           if (
             llmDeadline.isTimedOut() ||
             err?.name === "TimeoutError" ||
-            message.includes("STREAM_TIMEOUT")
+            rawMessage.includes("STREAM_TIMEOUT")
           ) {
             set.status = 504;
             return { success: false, error: message };

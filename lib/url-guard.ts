@@ -70,7 +70,15 @@ export function isBlockedPrivateOrInternalHost(
     host === "xip.io" ||
     host.endsWith(".xip.io") ||
     host === "traefik.me" ||
-    host.endsWith(".traefik.me")
+    host.endsWith(".traefik.me") ||
+    host === "localho.st" ||
+    host.endsWith(".localho.st") ||
+    host === "lacolhost.com" ||
+    host.endsWith(".lacolhost.com") ||
+    host === "rbndr.us" ||
+    host.endsWith(".rbndr.us") ||
+    host === "1u.ms" ||
+    host.endsWith(".1u.ms")
   ) {
     return true;
   }
@@ -89,7 +97,8 @@ export function isBlockedPrivateOrInternalHost(
     if (
       host === "::" ||
       host === "::1" ||
-      /^(?:0+:){7}0*1?$/.test(host) ||
+      /^::0*[0-9a-f]{1,4}$/.test(host) ||
+      /^(?:0+:){7}[0-9a-f]{1,4}$/.test(host) ||
       /^fe[89ab][0-9a-f]:/.test(host) ||
       /^fe[cdef][0-9a-f]:/.test(host) ||
       /^ff[0-9a-f]{2}:/.test(host) ||
@@ -100,6 +109,7 @@ export function isBlockedPrivateOrInternalHost(
       host.startsWith("2001::") ||
       /^2001:0+:/i.test(host) ||
       /^2001:0*2:/i.test(host) ||
+      /^2001:0*2[0-9a-f]:/i.test(host) ||
       /^2001:0*db8(?::|$)/i.test(host)
     ) {
       return true;
@@ -111,7 +121,7 @@ export function isBlockedPrivateOrInternalHost(
       return isPrivateOrReservedIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff);
     }
     const mappedDotted = host.match(
-      /^(?:::(?:ffff:)?|(?:0+:){5}ffff:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/,
+      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/,
     );
     if (mappedDotted) {
       return isPrivateOrReservedIpv4Octets(
@@ -121,7 +131,7 @@ export function isBlockedPrivateOrInternalHost(
       );
     }
     const mappedHex = host.match(
-      /^(?:::(?:ffff:)?|(?:0+:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
+      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
     );
     if (mappedHex) {
       const hi = parseInt(mappedHex[1], 16);

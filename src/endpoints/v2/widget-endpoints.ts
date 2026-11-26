@@ -86,6 +86,25 @@ export function timingSafeMatch(a?: string, b?: string): boolean {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
+/**
+ * Redacts upstream API keys / Bearer tokens / query credentials from error messages
+ * before surfacing diagnostics to clients or SSE streams.
+ */
+export function redactUpstreamLlmError(raw: unknown, maxChars = 300): string {
+  const str = typeof raw === "string" ? raw : String(raw ?? "");
+  const redacted = str
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]")
+    .replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]")
+    .replace(
+      /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ")
+    .trim();
+  return redacted.length > maxChars ? `${redacted.slice(0, maxChars)}...` : redacted;
+}
+
 /** Headers bag as Elysia hands it to a POST handler. */
 type AdminHeaders = Record<string, string | undefined>;
 
@@ -678,7 +697,9 @@ export const v2WidgetEndpoints = async (app: any) => {
             provider = createLLMProvider();
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = redactUpstreamLlmError(
+            err instanceof Error ? err.message : String(err),
+          );
           set.status = 500;
           return {
             success: false,
@@ -893,7 +914,10 @@ export const v2WidgetEndpoints = async (app: any) => {
             );
           } catch (err: any) {
             detachRequestAbort();
-            console.warn("[v2/ask] Pre-stream handshake failed:", err?.message);
+            console.warn(
+              "[v2/ask] Pre-stream handshake failed:",
+              redactUpstreamLlmError(err?.message),
+            );
 
             // 1. Upstream Provider / Model Outage
             // Check FIRST so it is not shadowed by generic 503 checks
@@ -904,7 +928,9 @@ export const v2WidgetEndpoints = async (app: any) => {
               set.status = 503;
               return {
                 success: false,
-                error: err?.message || "Upstream AI model is currently unavailable.",
+                error:
+                  redactUpstreamLlmError(err?.message) ||
+                  "Upstream AI model is currently unavailable.",
                 code: "UPSTREAM_MODEL_OUTAGE",
               };
             }
@@ -974,7 +1000,7 @@ export const v2WidgetEndpoints = async (app: any) => {
               return {
                 success: false,
                 error:
-                  err?.message ||
+                  redactUpstreamLlmError(err?.message) ||
                   "Upstream AI provider rejected the request payload.",
                 code: "UPSTREAM_CLIENT_ERROR",
               };
@@ -984,7 +1010,9 @@ export const v2WidgetEndpoints = async (app: any) => {
             set.status = 500;
             return {
               success: false,
-              error: err?.message || "Failed to establish AI upstream connection.",
+              error:
+                redactUpstreamLlmError(err?.message) ||
+                "Failed to establish AI upstream connection.",
               code: "HANDSHAKE_FAILED",
             };
           }
@@ -1036,7 +1064,9 @@ export const v2WidgetEndpoints = async (app: any) => {
                 }
               } catch (err: any) {
                 if (!abortController.signal.aborted) {
-                  const msg = err instanceof Error ? err.message : String(err);
+                  const msg = redactUpstreamLlmError(
+                    err instanceof Error ? err.message : String(err),
+                  );
                   sendChunk(controller, `\n[LLM error] ${msg}`);
                 }
               } finally {
@@ -1304,10 +1334,14 @@ export const v2WidgetEndpoints = async (app: any) => {
         }
         const result = await upsertWidget({
           id,
-          name: body?.name,
-          theme: body?.theme,
-          description: body?.description,
-          welcome_message: body?.welcome_message,
+          name: typeof body?.name === "string" ? body.name : undefined,
+          theme: typeof body?.theme === "string" ? body.theme : undefined,
+          description:
+            typeof body?.description === "string" ? body.description : undefined,
+          welcome_message:
+            typeof body?.welcome_message === "string"
+              ? body.welcome_message
+              : undefined,
           system_prompt: body?.system_prompt,
           suggested_questions: Array.isArray(body?.suggested_questions)
             ? body.suggested_questions
@@ -1332,12 +1366,14 @@ export const v2WidgetEndpoints = async (app: any) => {
       {
         body: t.Object({
           id: t.String(),
-          name: t.Optional(t.String()),
-          theme: t.Optional(t.String()),
-          description: t.Optional(t.String()),
-          welcome_message: t.Optional(t.String()),
+          name: t.Optional(t.Union([t.String(), t.Null()])),
+          theme: t.Optional(t.Union([t.String(), t.Null()])),
+          description: t.Optional(t.Union([t.String(), t.Null()])),
+          welcome_message: t.Optional(t.Union([t.String(), t.Null()])),
           system_prompt: t.Optional(t.Union([t.String(), t.Null()])),
-          suggested_questions: t.Optional(t.Array(t.String())),
+          suggested_questions: t.Optional(
+            t.Union([t.Array(t.String()), t.Null()]),
+          ),
           icon_url: t.Optional(t.Union([t.String(), t.Null()])),
           chat_bubble_size: t.Optional(t.Union([t.String(), t.Null()])),
         }),
@@ -1605,6 +1641,9 @@ export const v2WidgetEndpoints = async (app: any) => {
           };
         }
         const ok = await deleteWidget(id);
+        if (!ok) {
+          set.status = 500;
+        }
         return { success: ok };
       },
       {
@@ -1724,6 +1763,9 @@ export const v2WidgetEndpoints = async (app: any) => {
           system_prompt: body.system_prompt,
           context_text: body.context_text,
         });
+        if (!ok) {
+          set.status = 500;
+        }
         return { success: ok };
       },
       {
@@ -1798,6 +1840,9 @@ export const v2WidgetEndpoints = async (app: any) => {
           widgetId,
           (body?.title ?? null) as string | null,
         );
+        if (!ok) {
+          set.status = 500;
+        }
         return { success: ok };
       },
       {

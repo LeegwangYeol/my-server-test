@@ -41,12 +41,12 @@ export interface WidgetRow {
 
 export interface WidgetUpsertInput {
   id: string;
-  name?: string;
-  theme?: string;
-  description?: string;
-  welcome_message?: string;
+  name?: string | null;
+  theme?: string | null;
+  description?: string | null;
+  welcome_message?: string | null;
   system_prompt?: string | null;
-  suggested_questions?: string[];
+  suggested_questions?: string[] | null;
   /** Pass null/'' to clear back to the default glyph. */
   icon_url?: string | null;
   /** Pass null/'' to clear back to the bundle default (48px). */
@@ -326,7 +326,7 @@ export async function upsertWidget(
   }
 
   const patch: Record<string, unknown> = { id, is_deleted: false };
-  if (input.name !== undefined) {
+  if (input.name !== undefined && input.name !== null) {
     if (input.name.length > MAX_WIDGET_NAME_CHARS || input.name.includes("\x00")) {
       return {
         row: null,
@@ -337,7 +337,7 @@ export async function upsertWidget(
     }
     patch.name = input.name;
   }
-  if (input.theme !== undefined) {
+  if (input.theme !== undefined && input.theme !== null) {
     if (
       input.theme.length > MAX_WIDGET_THEME_CHARS ||
       /[\x00-\x1f\x7f]/.test(input.theme)
@@ -349,7 +349,7 @@ export async function upsertWidget(
     }
     patch.theme = input.theme;
   }
-  if (input.description !== undefined) {
+  if (input.description !== undefined && input.description !== null) {
     if (
       input.description.length > MAX_WIDGET_DESC_CHARS ||
       input.description.includes("\x00")
@@ -363,7 +363,7 @@ export async function upsertWidget(
     }
     patch.description = input.description;
   }
-  if (input.welcome_message !== undefined) {
+  if (input.welcome_message !== undefined && input.welcome_message !== null) {
     if (
       input.welcome_message.length > MAX_WIDGET_WELCOME_CHARS ||
       input.welcome_message.includes("\x00")
@@ -392,7 +392,7 @@ export async function upsertWidget(
     }
     patch.system_prompt = input.system_prompt;
   }
-  if (input.suggested_questions !== undefined) {
+  if (input.suggested_questions !== undefined && input.suggested_questions !== null) {
     if (input.suggested_questions.length > MAX_SUGGESTED_QUESTIONS) {
       return {
         row: null,

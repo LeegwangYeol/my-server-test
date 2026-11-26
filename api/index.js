@@ -702672,24 +702672,27 @@ var v1CommentList = (app) => {
           error: "Access Token is required"
         }),
         maxResults: t.Optional(
-          t.Union([t.String(), t.Number()], {
+          t.Union([t.String(), t.Number(), t.Null()], {
             description: "Maximum results per page (0-100)",
             error: "maxResults must be between 0 and 100"
           })
         ),
         pageToken: t.Optional(
-          t.String({
-            description: "Page token for pagination"
-          })
+          t.Union([
+            t.String({
+              description: "Page token for pagination"
+            }),
+            t.Null()
+          ])
         ),
         textFormat: t.Optional(
-          t.Union([t.Literal("html"), t.Literal("plainText")], {
+          t.Union([t.Literal("html"), t.Literal("plainText"), t.Null()], {
             description: "Comment text format (html or plainText)",
             error: "textFormat must be either 'html' or 'plainText'"
           })
         ),
         order: t.Optional(
-          t.Union([t.Literal("time"), t.Literal("relevance")], {
+          t.Union([t.Literal("time"), t.Literal("relevance"), t.Null()], {
             description: "Comment ordering (time or relevance)",
             error: "order must be either 'time' or 'relevance'"
           })
@@ -703042,15 +703045,18 @@ var v1ReplyList = (app) => {
           error: "Access Token\uC774 \uD544\uC694\uD569\uB2C8\uB2E4."
         }),
         maxResults: t.Optional(
-          t.Union([t.String(), t.Number()], {
+          t.Union([t.String(), t.Number(), t.Null()], {
             description: "\uD55C \uD398\uC774\uC9C0\uB2F9 \uCD5C\uB300 \uACB0\uACFC \uC218 (1-100)",
             error: "maxResults\uB294 1\uC5D0\uC11C 100 \uC0AC\uC774\uC758 \uAC12\uC774\uC5B4\uC57C \uD569\uB2C8\uB2E4."
           })
         ),
         pageToken: t.Optional(
-          t.String({
-            description: "Page token for pagination"
-          })
+          t.Union([
+            t.String({
+              description: "Page token for pagination"
+            }),
+            t.Null()
+          ])
         )
       }),
       response: {
@@ -703176,15 +703182,18 @@ var v1ChannelInfo = (app) => {
           error: "Access Token is required"
         }),
         maxResults: t.Optional(
-          t.Union([t.String(), t.Number()], {
+          t.Union([t.String(), t.Number(), t.Null()], {
             description: "Maximum results per page (0-50)",
             error: "maxResults must be between 0 and 50"
           })
         ),
         pageToken: t.Optional(
-          t.String({
-            description: "Page token for pagination"
-          })
+          t.Union([
+            t.String({
+              description: "Page token for pagination"
+            }),
+            t.Null()
+          ])
         )
       }),
       response: {
@@ -703387,15 +703396,18 @@ var v1VideoList = (app) => {
           error: "Access Token\uC774 \uD544\uC694\uD569\uB2C8\uB2E4."
         }),
         maxResults: t.Optional(
-          t.Union([t.String(), t.Number()], {
+          t.Union([t.String(), t.Number(), t.Null()], {
             description: "\uD55C \uD398\uC774\uC9C0\uB2F9 \uCD5C\uB300 \uACB0\uACFC \uC218 (0-50)",
             error: "\uCD5C\uB300 \uD398\uC774\uC9C0 \uACB0\uACFC\uC218\uB294 0 \uC5D0\uC11C 50 \uC0AC\uC774\uC785\uB2C8\uB2E4."
           })
         ),
         pageToken: t.Optional(
-          t.String({
-            description: "Page token for pagination"
-          })
+          t.Union([
+            t.String({
+              description: "Page token for pagination"
+            }),
+            t.Null()
+          ])
         )
       }),
       response: {
@@ -713418,6 +713430,28 @@ var MemoryKeyStore = class {
     return this.leases.get(keyId)?.size ?? 0;
   }
   /**
+   * Returns a pruned snapshot of live non-expired ZSET leases per keyId so
+   * UpstashRedisKeyStore can reconcile fail-open in-flight leases upon Redis recovery.
+   */
+  getActiveLeasesSnapshot() {
+    const now = this.now();
+    this.pruneAllExpiredLeases(now);
+    const snapshot = /* @__PURE__ */ new Map();
+    for (const [keyId, leaseMap] of this.leases.entries()) {
+      if (leaseMap.size === 0) continue;
+      const entries = [];
+      for (const [token, expireAt] of leaseMap.entries()) {
+        if (expireAt > now) {
+          entries.push({ token, expireAt });
+        }
+      }
+      if (entries.length > 0) {
+        snapshot.set(keyId, entries);
+      }
+    }
+    return snapshot;
+  }
+  /**
    * Retrieves operational metrics for a specific key.
    */
   async getKeyMetrics(keyId) {
@@ -714233,6 +714267,8 @@ var UpstashRedisKeyStore = class {
     // Storage circuit breaker state
     this.redisConsecutiveFailures = 0;
     this.storageBreakerOpenUntil = 0;
+    this.needsL1Reconcile = false;
+    this.inflightL1Reconcile = null;
     this.inflightExhaustionFlush = null;
     this.inflightSyncFlush = null;
     this.lastConfiguredKeys = [];
@@ -714248,6 +714284,18 @@ var UpstashRedisKeyStore = class {
      * or breaker-open, flushed upon recovery to prevent Redis EXHAUSTED / L1 ACTIVE split-brain deadlocks.
      */
     this.pendingActiveResets = /* @__PURE__ */ new Map();
+    /**
+     * Temporary 429 / 5xx cooldowns recorded in L1 while Redis was unreachable or
+     * breaker-open, reconciled via RELEASE_KEY_LUA upon recovery so Redis never
+     * immediately re-hammers keys still inside an active Retry-After window.
+     */
+    this.pendingCooldownReconciliations = /* @__PURE__ */ new Set();
+    /**
+     * Key IDs that allocated an L1 lease directly via `memoryFallback.reserveKey`
+     * during a Redis outage/breaker-open window (never set by `mirrorReservation`),
+     * reconciled in the single `flushPendingExhaustionsToRedis` pipeline upon recovery.
+     */
+    this.pendingFailOpenLeaseKeys = /* @__PURE__ */ new Set();
     if (typeof urlOrConfig === "object") {
       const defConc = typeof urlOrConfig.defaultMaxConcurrency === "number" && Number.isFinite(urlOrConfig.defaultMaxConcurrency) && urlOrConfig.defaultMaxConcurrency >= 1 ? Math.floor(urlOrConfig.defaultMaxConcurrency) : 5;
       this.restUrl = urlOrConfig.restUrl.replace(/\/$/, "");
@@ -714277,12 +714325,14 @@ var UpstashRedisKeyStore = class {
     this.pendingSyncKeys = clonedKeys;
     await this.memoryFallback.syncKeys(keys);
     if (this.isStorageBreakerOpen()) {
+      this.needsL1Reconcile = true;
       return;
     }
     try {
       await this.flushPendingSyncToRedis();
       this.recordSuccess();
     } catch (err) {
+      this.needsL1Reconcile = true;
       this.recordFailure(err);
       console.warn("[KeyStore:Upstash] Redis syncKeys degraded to in-memory:", err?.message || err);
     }
@@ -714299,11 +714349,17 @@ var UpstashRedisKeyStore = class {
       excludeKeyIds = maybeExclude;
     }
     if (this.isStorageBreakerOpen()) {
-      return this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
+      this.needsL1Reconcile = true;
+      const fbRes = await this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
+      if (fbRes?.keyId) {
+        this.pendingFailOpenLeaseKeys.add(fbRes.keyId);
+      }
+      return fbRes;
     }
     try {
       if (this.pendingSyncKeys !== null) {
         await this.flushPendingSyncToRedis();
+        await this.reconcileL1StatesToRedis();
       }
       await this.flushPendingExhaustionsToRedis();
       const clientNonce = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : "";
@@ -714332,8 +714388,13 @@ var UpstashRedisKeyStore = class {
       this.memoryFallback.mirrorReservation(keyId, leaseToken);
       return { keyId, leaseToken };
     } catch (err) {
+      this.needsL1Reconcile = true;
       this.recordFailure(err);
-      return this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
+      const fbRes = await this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
+      if (fbRes?.keyId) {
+        this.pendingFailOpenLeaseKeys.add(fbRes.keyId);
+      }
+      return fbRes;
     }
   }
   /**
@@ -714341,6 +714402,7 @@ var UpstashRedisKeyStore = class {
    */
   async acknowledgeHandshake(keyId, leaseToken) {
     if (this.isStorageBreakerOpen()) {
+      this.needsL1Reconcile = true;
       return this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
     }
     try {
@@ -714353,6 +714415,7 @@ var UpstashRedisKeyStore = class {
       await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
       return res === "GRADUATED_ACTIVE";
     } catch (err) {
+      this.needsL1Reconcile = true;
       this.recordFailure(err);
       return this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
     }
@@ -714376,6 +714439,7 @@ var UpstashRedisKeyStore = class {
     if (this.isStorageBreakerOpen()) {
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
+      this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
       return;
     }
     try {
@@ -714392,6 +714456,7 @@ var UpstashRedisKeyStore = class {
       this.recordFailure(err);
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
+      this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
     }
   }
   /**
@@ -714471,6 +714536,7 @@ var UpstashRedisKeyStore = class {
     const accountId = targetBefore?.accountId;
     const sibling402Ids = [];
     this.pendingPermanentExhaustions.delete(keyId);
+    this.pendingCooldownReconciliations.delete(keyId);
     if (accountId) {
       for (const st of statesBefore) {
         if (st.accountId === accountId) {
@@ -714480,6 +714546,7 @@ var UpstashRedisKeyStore = class {
           }
           if (st.id !== keyId && st.status === "EXHAUSTED" && st.lastStatusCode === 402) {
             sibling402Ids.push(st.id);
+            this.pendingCooldownReconciliations.delete(st.id);
           }
         }
       }
@@ -714496,39 +714563,97 @@ var UpstashRedisKeyStore = class {
   }
   // --- Internal Fail-Open Circuit Breaker & HTTP Transport ---
   async reconcileL1StatesToRedis() {
-    const states = await this.memoryFallback.getAllStates();
-    const pipeline = [];
-    const brokenAccounts = /* @__PURE__ */ new Set();
-    for (const st of states) {
-      if (st.status === "EXHAUSTED") {
-        pipeline.push([
-          "HSET",
-          `openrouter:key:${st.id}`,
-          "state",
-          "EXHAUSTED",
-          "last_error_code",
-          String(st.lastStatusCode ?? 402),
-          "last_error_message",
-          (st.lastErrorMessage ?? "Exhausted").slice(0, 200)
-        ]);
-        if (st.lastStatusCode === 402 && st.accountId && !brokenAccounts.has(st.accountId)) {
-          brokenAccounts.add(st.accountId);
-          pipeline.push(["SET", `openrouter:account:${st.accountId}:broken`, "1", "EX", "86400"]);
+    if (this.inflightL1Reconcile) {
+      return this.inflightL1Reconcile;
+    }
+    const runReconcile = (async () => {
+      const now = Date.now();
+      const states = await this.memoryFallback.getAllStates();
+      const activeLeases = this.memoryFallback.getActiveLeasesSnapshot();
+      const pipeline = [];
+      const brokenAccounts = /* @__PURE__ */ new Set();
+      for (const st of states) {
+        if (this.pendingPermanentExhaustions.has(st.id)) {
+          continue;
         }
-      } else if ((st.status === "RATE_LIMITED" || st.status === "TRANSIENT_BACKOFF") && Number.isFinite(st.cooldownUntil) && st.cooldownUntil > Date.now()) {
-        pipeline.push([
-          "HSET",
-          `openrouter:key:${st.id}`,
-          "state",
-          st.status,
-          "cooldown_until",
-          String(Math.floor(st.cooldownUntil))
-        ]);
+        if (st.status === "EXHAUSTED") {
+          pipeline.push([
+            "HSET",
+            `openrouter:key:${st.id}`,
+            "state",
+            "EXHAUSTED",
+            "last_error_code",
+            String(st.lastStatusCode ?? 402),
+            "last_error_message",
+            (st.lastErrorMessage ?? "Exhausted").slice(0, 200)
+          ]);
+          if (st.lastStatusCode === 402 && st.accountId && !brokenAccounts.has(st.accountId)) {
+            brokenAccounts.add(st.accountId);
+            pipeline.push(["SET", `openrouter:account:${st.accountId}:broken`, "1", "EX", "86400"]);
+          }
+        } else if ((st.status === "RATE_LIMITED" || st.status === "TRANSIENT_BACKOFF") && Number.isFinite(st.cooldownUntil) && st.cooldownUntil > now) {
+          pipeline.push([
+            "HSET",
+            `openrouter:key:${st.id}`,
+            "state",
+            st.status,
+            "cooldown_until",
+            String(Math.floor(st.cooldownUntil)),
+            "consecutive_429s",
+            String(Math.max(0, Math.floor(st.consecutive429s || 0))),
+            "consecutive_failures",
+            String(Math.max(0, Math.floor(st.consecutiveFailures || 0)))
+          ]);
+        } else if (st.status === "WARMUP") {
+          const warmupFields = ["state", "WARMUP"];
+          if (st.canaryToken) {
+            warmupFields.push("canary_token", st.canaryToken);
+          }
+          pipeline.push(["HSET", `openrouter:key:${st.id}`, ...warmupFields]);
+        }
+      }
+      for (const [keyId, entries] of activeLeases.entries()) {
+        const zaddArgs = [];
+        for (const entry of entries) {
+          if (entry.expireAt > now) {
+            zaddArgs.push(Math.floor(entry.expireAt), entry.token);
+          }
+        }
+        if (zaddArgs.length > 0) {
+          pipeline.push(["ZADD", `openrouter:key:${keyId}:leases`, ...zaddArgs]);
+        }
+      }
+      if (pipeline.length > 0) {
+        await this.execPipeline(pipeline);
+      }
+      this.needsL1Reconcile = false;
+    })().finally(() => {
+      if (this.inflightL1Reconcile === runReconcile) {
+        this.inflightL1Reconcile = null;
+      }
+    });
+    this.inflightL1Reconcile = runReconcile;
+    return runReconcile;
+  }
+  async reconcileLiveLeasesToRedis() {
+    const now = Date.now();
+    const activeLeases = this.memoryFallback.getActiveLeasesSnapshot();
+    const pipeline = [];
+    for (const [keyId, entries] of activeLeases.entries()) {
+      const zaddArgs = [];
+      for (const entry of entries) {
+        if (entry.expireAt > now) {
+          zaddArgs.push(Math.floor(entry.expireAt), entry.token);
+        }
+      }
+      if (zaddArgs.length > 0) {
+        pipeline.push(["ZADD", `openrouter:key:${keyId}:leases`, ...zaddArgs]);
       }
     }
     if (pipeline.length > 0) {
       await this.execPipeline(pipeline);
     }
+    this.needsL1Reconcile = false;
   }
   async flushPendingSyncToRedis() {
     if (this.pendingSyncKeys === null) {
@@ -714591,11 +714716,17 @@ var UpstashRedisKeyStore = class {
     this.inflightSyncFlush = runSync;
     return runSync;
   }
+  queueCooldownReconciliationIfNeeded(keyId, statusCode) {
+    if (statusCode === 429 || statusCode >= 500 || statusCode === 408) {
+      this.pendingCooldownReconciliations.add(keyId);
+    }
+  }
   async queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg) {
     if (statusCode !== 402 && statusCode !== 401 && statusCode !== 403) {
       return;
     }
     this.pendingActiveResets.delete(keyId);
+    this.pendingCooldownReconciliations.delete(keyId);
     const states = await this.memoryFallback.getAllStates();
     const memState = states.find((s) => s.id === keyId);
     if (statusCode === 402 && memState?.accountId) {
@@ -714620,7 +714751,7 @@ var UpstashRedisKeyStore = class {
     });
   }
   async flushPendingExhaustionsToRedis() {
-    if (this.pendingPermanentExhaustions.size === 0 && this.pendingActiveResets.size === 0) {
+    if (this.pendingPermanentExhaustions.size === 0 && this.pendingActiveResets.size === 0 && this.pendingCooldownReconciliations.size === 0 && this.pendingFailOpenLeaseKeys.size === 0) {
       return;
     }
     if (this.inflightExhaustionFlush) {
@@ -714629,10 +714760,31 @@ var UpstashRedisKeyStore = class {
     const runFlush = (async () => {
       const snapshotResets = new Map(this.pendingActiveResets);
       const snapshot = new Map(this.pendingPermanentExhaustions);
-      if (snapshot.size === 0 && snapshotResets.size === 0) return;
+      const snapshotCooldowns = new Set(this.pendingCooldownReconciliations);
+      const snapshotLeaseKeys = new Set(this.pendingFailOpenLeaseKeys);
+      if (snapshot.size === 0 && snapshotResets.size === 0 && snapshotCooldowns.size === 0 && snapshotLeaseKeys.size === 0) {
+        return;
+      }
       const states = await this.memoryFallback.getAllStates();
       const stateMap = new Map(states.map((s) => [s.id, s]));
       const pipeline = [];
+      if (snapshotLeaseKeys.size > 0) {
+        const nowLeaseMs = Date.now();
+        const activeLeases = this.memoryFallback.getActiveLeasesSnapshot();
+        for (const leaseKeyId of snapshotLeaseKeys) {
+          const entries = activeLeases.get(leaseKeyId);
+          if (!entries || entries.length === 0) continue;
+          const zaddArgs = [];
+          for (const entry of entries) {
+            if (entry.expireAt > nowLeaseMs) {
+              zaddArgs.push(Math.floor(entry.expireAt), entry.token);
+            }
+          }
+          if (zaddArgs.length > 0) {
+            pipeline.push(["ZADD", `openrouter:key:${leaseKeyId}:leases`, ...zaddArgs]);
+          }
+        }
+      }
       const clearedAccounts = /* @__PURE__ */ new Set();
       for (const [resetKeyId, resetInfo] of snapshotResets.entries()) {
         for (const targetId of [resetKeyId, ...resetInfo.sibling402Ids]) {
@@ -714720,6 +714872,25 @@ var UpstashRedisKeyStore = class {
       if (pipeline.length > 0) {
         await this.execPipeline(pipeline);
       }
+      const nowMs = Date.now();
+      for (const cdKeyId of snapshotCooldowns) {
+        const st = stateMap.get(cdKeyId);
+        if (st && (st.status === "RATE_LIMITED" || st.status === "TRANSIENT_BACKOFF") && Number.isFinite(st.cooldownUntil) && st.cooldownUntil > nowMs) {
+          const remainMs = Math.max(1e3, Math.floor(st.cooldownUntil - nowMs));
+          const syncStatus = st.status === "RATE_LIMITED" ? 429 : st.lastStatusCode ?? 503;
+          await this.evalLua(
+            RELEASE_KEY_LUA,
+            [`openrouter:key:${cdKeyId}`],
+            [
+              `reconcile:${cdKeyId}:${nowMs}`,
+              syncStatus,
+              remainMs,
+              (st.lastErrorMessage ?? "Reconciled L1 cooldown").slice(0, 200)
+            ]
+          );
+        }
+        this.pendingCooldownReconciliations.delete(cdKeyId);
+      }
       for (const [resetKeyId, flushedReset] of snapshotResets.entries()) {
         if (this.pendingActiveResets.get(resetKeyId) === flushedReset) {
           this.pendingActiveResets.delete(resetKeyId);
@@ -714730,6 +714901,10 @@ var UpstashRedisKeyStore = class {
           this.pendingPermanentExhaustions.delete(keyId);
         }
       }
+      for (const leaseKeyId of snapshotLeaseKeys) {
+        this.pendingFailOpenLeaseKeys.delete(leaseKeyId);
+      }
+      this.needsL1Reconcile = false;
     })().finally(() => {
       if (this.inflightExhaustionFlush === runFlush) {
         this.inflightExhaustionFlush = null;
@@ -714770,6 +714945,8 @@ var UpstashRedisKeyStore = class {
       signal: AbortSignal.timeout(this.timeoutMs)
     });
     if (!res.ok) {
+      void res.body?.cancel().catch(() => {
+      });
       throw new Error(`Upstash HTTP ${res.status}: ${res.statusText}`);
     }
     const data = await res.json();
@@ -714789,6 +714966,8 @@ var UpstashRedisKeyStore = class {
       signal: AbortSignal.timeout(this.timeoutMs)
     });
     if (!res.ok) {
+      void res.body?.cancel().catch(() => {
+      });
       throw new Error(`Upstash HTTP ${res.status}: ${res.statusText}`);
     }
     const data = await res.json();
@@ -714809,6 +714988,8 @@ var UpstashRedisKeyStore = class {
       signal: AbortSignal.timeout(pipelineTimeoutMs)
     });
     if (!res.ok) {
+      void res.body?.cancel().catch(() => {
+      });
       throw new Error(`Upstash HTTP ${res.status}: ${res.statusText}`);
     }
     const data = await res.json();
@@ -715680,7 +715861,7 @@ function isBlockedPrivateOrInternalHost(rawHost, options) {
   const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "").replace(/\.+$/, "");
   if (!host) return true;
   if (!host.includes(".") && !host.includes(":")) return true;
-  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "instance-data" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me")) {
+  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "instance-data" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me") || host === "localho.st" || host.endsWith(".localho.st") || host === "lacolhost.com" || host.endsWith(".lacolhost.com") || host === "rbndr.us" || host.endsWith(".rbndr.us") || host === "1u.ms" || host.endsWith(".1u.ms")) {
     return true;
   }
   if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return true;
@@ -715691,7 +715872,7 @@ function isBlockedPrivateOrInternalHost(rawHost, options) {
   }
   if (host.includes(":") || import_net.default.isIPv6(host)) {
     if (options?.blockAllIpv6) return true;
-    if (host === "::" || host === "::1" || /^(?:0+:){7}0*1?$/.test(host) || /^fe[89ab][0-9a-f]:/.test(host) || /^fe[cdef][0-9a-f]:/.test(host) || /^ff[0-9a-f]{2}:/.test(host) || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("64:ff9b:") || host.startsWith("100::") || host.startsWith("2001::") || /^2001:0+:/i.test(host) || /^2001:0*2:/i.test(host) || /^2001:0*db8(?::|$)/i.test(host)) {
+    if (host === "::" || host === "::1" || /^::0*[0-9a-f]{1,4}$/.test(host) || /^(?:0+:){7}[0-9a-f]{1,4}$/.test(host) || /^fe[89ab][0-9a-f]:/.test(host) || /^fe[cdef][0-9a-f]:/.test(host) || /^ff[0-9a-f]{2}:/.test(host) || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("64:ff9b:") || host.startsWith("100::") || host.startsWith("2001::") || /^2001:0+:/i.test(host) || /^2001:0*2:/i.test(host) || /^2001:0*2[0-9a-f]:/i.test(host) || /^2001:0*db8(?::|$)/i.test(host)) {
       return true;
     }
     const sixToFour = host.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/);
@@ -715701,7 +715882,7 @@ function isBlockedPrivateOrInternalHost(rawHost, options) {
       return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
     }
     const mappedDotted = host.match(
-      /^(?:::(?:ffff:)?|(?:0+:){5}ffff:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
+      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
     );
     if (mappedDotted) {
       return isPrivateOrReservedIpv4Octets(
@@ -715711,7 +715892,7 @@ function isBlockedPrivateOrInternalHost(rawHost, options) {
       );
     }
     const mappedHex = host.match(
-      /^(?:::(?:ffff:)?|(?:0+:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
+      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
     );
     if (mappedHex) {
       const hi = parseInt(mappedHex[1], 16);
@@ -715966,7 +716147,7 @@ async function upsertWidget(input) {
     };
   }
   const patch = { id, is_deleted: false };
-  if (input.name !== void 0) {
+  if (input.name !== void 0 && input.name !== null) {
     if (input.name.length > MAX_WIDGET_NAME_CHARS || input.name.includes("\0")) {
       return {
         row: null,
@@ -715975,7 +716156,7 @@ async function upsertWidget(input) {
     }
     patch.name = input.name;
   }
-  if (input.theme !== void 0) {
+  if (input.theme !== void 0 && input.theme !== null) {
     if (input.theme.length > MAX_WIDGET_THEME_CHARS || /[\x00-\x1f\x7f]/.test(input.theme)) {
       return {
         row: null,
@@ -715984,7 +716165,7 @@ async function upsertWidget(input) {
     }
     patch.theme = input.theme;
   }
-  if (input.description !== void 0) {
+  if (input.description !== void 0 && input.description !== null) {
     if (input.description.length > MAX_WIDGET_DESC_CHARS || input.description.includes("\0")) {
       return {
         row: null,
@@ -715993,7 +716174,7 @@ async function upsertWidget(input) {
     }
     patch.description = input.description;
   }
-  if (input.welcome_message !== void 0) {
+  if (input.welcome_message !== void 0 && input.welcome_message !== null) {
     if (input.welcome_message.length > MAX_WIDGET_WELCOME_CHARS || input.welcome_message.includes("\0")) {
       return {
         row: null,
@@ -716011,7 +716192,7 @@ async function upsertWidget(input) {
     }
     patch.system_prompt = input.system_prompt;
   }
-  if (input.suggested_questions !== void 0) {
+  if (input.suggested_questions !== void 0 && input.suggested_questions !== null) {
     if (input.suggested_questions.length > MAX_SUGGESTED_QUESTIONS) {
       return {
         row: null,
@@ -716165,6 +716346,14 @@ function timingSafeMatch(a, b) {
   const hashA = import_crypto9.default.createHash("sha256").update(a).digest();
   const hashB = import_crypto9.default.createHash("sha256").update(b).digest();
   return import_crypto9.default.timingSafeEqual(hashA, hashB);
+}
+function redactUpstreamLlmError(raw, maxChars = 300) {
+  const str = typeof raw === "string" ? raw : String(raw ?? "");
+  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(
+    /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
+    "$1[REDACTED]"
+  ).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ").trim();
+  return redacted.length > maxChars ? `${redacted.slice(0, maxChars)}...` : redacted;
 }
 function requireAdmin(headers, set) {
   const expected = process.env.ADMIN_TOKEN?.trim();
@@ -716637,7 +716826,9 @@ var v2WidgetEndpoints = async (app) => {
             provider = createLLMProvider();
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = redactUpstreamLlmError(
+            err instanceof Error ? err.message : String(err)
+          );
           set.status = 500;
           return {
             success: false,
@@ -716801,12 +716992,15 @@ var v2WidgetEndpoints = async (app) => {
             );
           } catch (err) {
             detachRequestAbort();
-            console.warn("[v2/ask] Pre-stream handshake failed:", err?.message);
+            console.warn(
+              "[v2/ask] Pre-stream handshake failed:",
+              redactUpstreamLlmError(err?.message)
+            );
             if (err?.code === "UPSTREAM_MODEL_OUTAGE" || err?.name === "UpstreamProviderOutageError") {
               set.status = 503;
               return {
                 success: false,
-                error: err?.message || "Upstream AI model is currently unavailable.",
+                error: redactUpstreamLlmError(err?.message) || "Upstream AI model is currently unavailable.",
                 code: "UPSTREAM_MODEL_OUTAGE"
               };
             }
@@ -716844,14 +717038,14 @@ var v2WidgetEndpoints = async (app) => {
               set.status = err?.statusCode === 413 ? 413 : 502;
               return {
                 success: false,
-                error: err?.message || "Upstream AI provider rejected the request payload.",
+                error: redactUpstreamLlmError(err?.message) || "Upstream AI provider rejected the request payload.",
                 code: "UPSTREAM_CLIENT_ERROR"
               };
             }
             set.status = 500;
             return {
               success: false,
-              error: err?.message || "Failed to establish AI upstream connection.",
+              error: redactUpstreamLlmError(err?.message) || "Failed to establish AI upstream connection.",
               code: "HANDSHAKE_FAILED"
             };
           }
@@ -716892,7 +717086,9 @@ var v2WidgetEndpoints = async (app) => {
                 }
               } catch (err) {
                 if (!abortController.signal.aborted) {
-                  const msg = err instanceof Error ? err.message : String(err);
+                  const msg = redactUpstreamLlmError(
+                    err instanceof Error ? err.message : String(err)
+                  );
                   sendChunk(controller, `
 [LLM error] ${msg}`);
                 }
@@ -717093,10 +717289,10 @@ var v2WidgetEndpoints = async (app) => {
         }
         const result = await upsertWidget({
           id,
-          name: body?.name,
-          theme: body?.theme,
-          description: body?.description,
-          welcome_message: body?.welcome_message,
+          name: typeof body?.name === "string" ? body.name : void 0,
+          theme: typeof body?.theme === "string" ? body.theme : void 0,
+          description: typeof body?.description === "string" ? body.description : void 0,
+          welcome_message: typeof body?.welcome_message === "string" ? body.welcome_message : void 0,
           system_prompt: body?.system_prompt,
           suggested_questions: Array.isArray(body?.suggested_questions) ? body.suggested_questions : void 0,
           icon_url: body?.icon_url,
@@ -717114,12 +717310,14 @@ var v2WidgetEndpoints = async (app) => {
       {
         body: t.Object({
           id: t.String(),
-          name: t.Optional(t.String()),
-          theme: t.Optional(t.String()),
-          description: t.Optional(t.String()),
-          welcome_message: t.Optional(t.String()),
+          name: t.Optional(t.Union([t.String(), t.Null()])),
+          theme: t.Optional(t.Union([t.String(), t.Null()])),
+          description: t.Optional(t.Union([t.String(), t.Null()])),
+          welcome_message: t.Optional(t.Union([t.String(), t.Null()])),
           system_prompt: t.Optional(t.Union([t.String(), t.Null()])),
-          suggested_questions: t.Optional(t.Array(t.String())),
+          suggested_questions: t.Optional(
+            t.Union([t.Array(t.String()), t.Null()])
+          ),
           icon_url: t.Optional(t.Union([t.String(), t.Null()])),
           chat_bubble_size: t.Optional(t.Union([t.String(), t.Null()]))
         }),
@@ -717319,6 +717517,9 @@ var v2WidgetEndpoints = async (app) => {
           };
         }
         const ok = await deleteWidget(id);
+        if (!ok) {
+          set.status = 500;
+        }
         return { success: ok };
       },
       {
@@ -717397,6 +717598,9 @@ var v2WidgetEndpoints = async (app) => {
           system_prompt: body.system_prompt,
           context_text: body.context_text
         });
+        if (!ok) {
+          set.status = 500;
+        }
         return { success: ok };
       },
       {
@@ -717450,6 +717654,9 @@ var v2WidgetEndpoints = async (app) => {
           widgetId,
           body?.title ?? null
         );
+        if (!ok) {
+          set.status = 500;
+        }
         return { success: ok };
       },
       {
@@ -718396,6 +718603,10 @@ var v2SmsEndpoints = async (app) => {
 
 // src/endpoints/v2/llm-endpoints.ts
 var import_net2 = __toESM(require("net"));
+function toWellFormedString(raw) {
+  const fn = raw.toWellFormed;
+  return typeof fn === "function" ? fn.call(raw) : raw;
+}
 var MAX_SYSTEM_CHARS = 2e4;
 var MAX_PROMPT_CHARS = 3e4;
 var MAX_GENERATED_TEXT_CHARS = 2e5;
@@ -718412,9 +718623,13 @@ var BLOCKED_EXACT_HOSTS = /* @__PURE__ */ new Set([
   "localtest.me",
   "vcap.me",
   "traefik.me",
+  "localho.st",
+  "lacolhost.com",
   "nip.io",
   "sslip.io",
-  "xip.io"
+  "xip.io",
+  "rbndr.us",
+  "1u.ms"
 ]);
 var BLOCKED_HOST_SUFFIXES = [
   ".localhost",
@@ -718438,7 +718653,11 @@ var BLOCKED_HOST_SUFFIXES = [
   ".lvh.me",
   ".localtest.me",
   ".vcap.me",
-  ".traefik.me"
+  ".traefik.me",
+  ".localho.st",
+  ".lacolhost.com",
+  ".rbndr.us",
+  ".1u.ms"
 ];
 function isPrivateOrReservedIpv4(ip) {
   const parts = ip.split(".").map((x) => Number(x));
@@ -718593,10 +718812,21 @@ async function fetchRemoteImageDataUri(remoteUrl, clientSignal, sharedBudget) {
     return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
   }
   const deadline = createCombinedDeadlineSignal(8e3, clientSignal);
-  const onBudgetAbort = () => {
+  let activeReader = null;
+  let accountedBytes = 0;
+  const rollbackAccountedBytes = () => {
+    if (sharedBudget && accountedBytes > 0 && !sharedBudget.exceeded) {
+      sharedBudget.totalBytes = Math.max(0, sharedBudget.totalBytes - accountedBytes);
+      accountedBytes = 0;
+    }
   };
+  const onAbortCancelReader = () => {
+    void activeReader?.cancel().catch(() => {
+    });
+  };
+  deadline.signal.addEventListener("abort", onAbortCancelReader, { once: true });
   if (sharedBudget) {
-    sharedBudget.signal.addEventListener("abort", onBudgetAbort, { once: true });
+    sharedBudget.signal.addEventListener("abort", onAbortCancelReader, { once: true });
   }
   try {
     const anySignalFn = AbortSignal.any;
@@ -718621,6 +718851,10 @@ async function fetchRemoteImageDataUri(remoteUrl, clientSignal, sharedBudget) {
       return { ok: false, fatal: false, error: "empty image body" };
     }
     const reader = resp.body.getReader();
+    activeReader = reader;
+    if (deadline.signal.aborted || sharedBudget?.signal.aborted) {
+      onAbortCancelReader();
+    }
     const chunks = [];
     let total = 0;
     let headerChecked = false;
@@ -718631,20 +718865,42 @@ async function fetchRemoteImageDataUri(remoteUrl, clientSignal, sharedBudget) {
           });
           return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
         }
+        if (deadline.signal.aborted) {
+          rollbackAccountedBytes();
+          await reader.cancel().catch(() => {
+          });
+          return {
+            ok: false,
+            fatal: false,
+            error: deadline.isTimedOut() ? "remote image timed out after 8000ms" : "client aborted request"
+          };
+        }
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          if (sharedBudget?.exceeded) {
+            return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
+          }
+          if (deadline.signal.aborted) {
+            rollbackAccountedBytes();
+            return {
+              ok: false,
+              fatal: false,
+              error: deadline.isTimedOut() ? "remote image timed out after 8000ms" : "client aborted request"
+            };
+          }
+          break;
+        }
         if (value && value.byteLength > 0) {
           total += value.byteLength;
           if (total > MAX_REMOTE_IMAGE_BYTES) {
-            if (sharedBudget) {
-              sharedBudget.totalBytes -= total - value.byteLength;
-            }
+            rollbackAccountedBytes();
             await reader.cancel().catch(() => {
             });
             return { ok: false, fatal: false, error: "remote image stream exceeded 6MB limit" };
           }
           if (sharedBudget) {
             sharedBudget.totalBytes += value.byteLength;
+            accountedBytes += value.byteLength;
             if (sharedBudget.totalBytes > MAX_TOTAL_IMAGE_BYTES) {
               sharedBudget.exceeded = true;
               sharedBudget.abortAll();
@@ -718662,9 +718918,7 @@ async function fetchRemoteImageDataUri(remoteUrl, clientSignal, sharedBudget) {
             headerChecked = true;
             const head2 = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
             if (!sniffImageMime(head2)) {
-              if (sharedBudget) {
-                sharedBudget.totalBytes -= total;
-              }
+              rollbackAccountedBytes();
               await reader.cancel().catch(() => {
               });
               return {
@@ -718677,6 +718931,7 @@ async function fetchRemoteImageDataUri(remoteUrl, clientSignal, sharedBudget) {
         }
       }
     } finally {
+      activeReader = null;
       try {
         reader.releaseLock();
       } catch {
@@ -718685,9 +718940,7 @@ async function fetchRemoteImageDataUri(remoteUrl, clientSignal, sharedBudget) {
     const merged = Buffer.concat(chunks);
     const mime2 = sniffImageMime(merged);
     if (!mime2) {
-      if (sharedBudget) {
-        sharedBudget.totalBytes -= total;
-      }
+      rollbackAccountedBytes();
       return { ok: false, fatal: false, error: "remote file is not a supported image (jpeg/png/webp/gif)" };
     }
     return {
@@ -718699,11 +718952,13 @@ async function fetchRemoteImageDataUri(remoteUrl, clientSignal, sharedBudget) {
     if (sharedBudget?.exceeded) {
       return { ok: false, fatal: true, error: "combined image payload exceeds 12MB limit" };
     }
+    rollbackAccountedBytes();
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, fatal: false, error: msg };
   } finally {
+    deadline.signal.removeEventListener("abort", onAbortCancelReader);
     if (sharedBudget) {
-      sharedBudget.signal.removeEventListener("abort", onBudgetAbort);
+      sharedBudget.signal.removeEventListener("abort", onAbortCancelReader);
     }
     deadline.cleanup();
   }
@@ -718740,7 +718995,7 @@ var v2LlmEndpoints = async (app) => {
           set.status = 401;
           return { success: false, error: "unauthorized" };
         }
-        const prompt = typeof body?.prompt === "string" ? body.prompt.replace(/\x00+/g, "").trim() : "";
+        const prompt = typeof body?.prompt === "string" ? toWellFormedString(body.prompt).replace(/\x00+/g, "").trim() : "";
         if (!prompt) {
           set.status = 400;
           return { success: false, error: "prompt required" };
@@ -718749,7 +719004,7 @@ var v2LlmEndpoints = async (app) => {
           set.status = 400;
           return { success: false, error: `prompt exceeds maximum length of ${MAX_PROMPT_CHARS} characters` };
         }
-        const system = typeof body?.system === "string" ? body.system.replace(/\x00+/g, "").trim() : "";
+        const system = typeof body?.system === "string" ? toWellFormedString(body.system).replace(/\x00+/g, "").trim() : "";
         if (system.length > MAX_SYSTEM_CHARS) {
           set.status = 400;
           return { success: false, error: `system exceeds maximum length of ${MAX_SYSTEM_CHARS} characters` };
@@ -718783,7 +719038,9 @@ var v2LlmEndpoints = async (app) => {
         try {
           provider = createRotatingOrConfiguredProvider();
         } catch (cfgErr) {
-          const msg = cfgErr instanceof Error ? cfgErr.message : String(cfgErr);
+          const msg = redactUpstreamLlmError(
+            cfgErr instanceof Error ? cfgErr.message : String(cfgErr)
+          );
           set.status = 500;
           return { success: false, error: `[LLM configuration error] ${msg}` };
         }
@@ -718869,7 +719126,12 @@ var v2LlmEndpoints = async (app) => {
         } else {
           messages.push({ role: "user", content: prompt });
         }
-        const llmDeadline = createCombinedDeadlineSignal(35e3, request?.signal);
+        const rawGenTimeout = Number.parseInt(
+          process.env.LLM_GENERATE_TIMEOUT_MS?.trim() ?? "35000",
+          10
+        );
+        const llmTimeoutMs = Number.isInteger(rawGenTimeout) && rawGenTimeout >= 50 && rawGenTimeout <= 55e3 ? rawGenTimeout : 35e3;
+        const llmDeadline = createCombinedDeadlineSignal(llmTimeoutMs, request?.signal);
         try {
           const chunks = [];
           let totalChars = 0;
@@ -718891,6 +719153,17 @@ var v2LlmEndpoints = async (app) => {
               if (totalChars >= MAX_GENERATED_TEXT_CHARS) break;
             }
           }
+          if (request?.signal?.aborted) {
+            set.status = 499;
+            return { success: false, error: "Client aborted request." };
+          }
+          if (llmDeadline.isTimedOut()) {
+            set.status = 504;
+            return {
+              success: false,
+              error: `LLM generation timed out after ${llmTimeoutMs}ms`
+            };
+          }
           const text = chunks.join("").trim();
           if (!text) {
             set.status = 502;
@@ -718903,7 +719176,8 @@ var v2LlmEndpoints = async (app) => {
             imagesUsed: loadedImages
           };
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+          const rawMessage = err instanceof Error ? err.message : String(err);
+          const message = redactUpstreamLlmError(rawMessage);
           if (request?.signal?.aborted || err?.statusCode === 499 || err?.code === "CLIENT_ABORTED" || !llmDeadline.isTimedOut() && err?.name === "AbortError") {
             set.status = 499;
             return { success: false, error: "Client aborted request." };
@@ -718936,7 +719210,7 @@ var v2LlmEndpoints = async (app) => {
               code: "UPSTREAM_CLIENT_ERROR"
             };
           }
-          if (llmDeadline.isTimedOut() || err?.name === "TimeoutError" || message.includes("STREAM_TIMEOUT")) {
+          if (llmDeadline.isTimedOut() || err?.name === "TimeoutError" || rawMessage.includes("STREAM_TIMEOUT")) {
             set.status = 504;
             return { success: false, error: message };
           }
@@ -719367,6 +719641,25 @@ function normalizePathname(rawPathname) {
 function extractMediaType(rawContentType) {
   return String(rawContentType ?? "").split(";")[0].trim().toLowerCase();
 }
+function isAuthorizedAdminRequest(normPath, request) {
+  const xAdminToken = (request.headers.get("x-admin-token") || "").trim();
+  const rawBearer = (request.headers.get("authorization") || "").trim();
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(rawBearer);
+  const token = normPath === "/v2/admin/llm/generate" ? xAdminToken || (bearerMatch ? bearerMatch[1].trim() : "") : xAdminToken;
+  if (!token) return false;
+  if (normPath === "/v2/admin/mail/send") {
+    const mailToken = process.env.MAIL_SEND_TOKEN?.trim();
+    const adminToken2 = process.env.ADMIN_TOKEN?.trim();
+    return !!mailToken && timingSafeMatch(token, mailToken) || !!adminToken2 && timingSafeMatch(token, adminToken2);
+  }
+  if (normPath === "/v2/admin/llm/generate") {
+    const genToken = process.env.LLM_GENERATE_TOKEN?.trim();
+    const adminToken2 = process.env.ADMIN_TOKEN?.trim();
+    return !!genToken && timingSafeMatch(token, genToken) || !!adminToken2 && timingSafeMatch(token, adminToken2);
+  }
+  const adminToken = process.env.ADMIN_TOKEN?.trim();
+  return !!adminToken && timingSafeMatch(token, adminToken);
+}
 async function readBoundedBodyBytes(request, maxBytes, errToken = "PAYLOAD_TOO_LARGE") {
   if (!request.body) return new Uint8Array(0);
   const reader = request.body.getReader();
@@ -719792,13 +720085,22 @@ var createApp = async (serverless = false) => {
           headers: { "content-type": rawCt }
         }).formData();
         const parsed = {};
+        let multipartFieldCount = 0;
         fd.forEach((value, key) => {
+          multipartFieldCount++;
+          if (multipartFieldCount > 32) {
+            throw new Error("PAYLOAD_TOO_LARGE_2MB");
+          }
           if (key === "__proto__" || key === "constructor" || key === "prototype") {
             return;
           }
           if (Object.prototype.hasOwnProperty.call(parsed, key)) {
             const prev = parsed[key];
-            parsed[key] = Array.isArray(prev) ? [...prev, value] : [prev, value];
+            if (Array.isArray(prev)) {
+              prev.push(value);
+            } else {
+              parsed[key] = [prev, value];
+            }
           } else {
             parsed[key] = value;
           }
@@ -719824,6 +720126,9 @@ var createApp = async (serverless = false) => {
         reqPath = "/";
       }
       const isWidgetPublicRoute = reqPath === "/v2/ask" || reqPath === "/v2/widget/create-thread" || reqPath === "/v2/widget/view";
+      if (reqPath.startsWith("/v2/admin/") && !isAuthorizedAdminRequest(reqPath, request)) {
+        return {};
+      }
       if (reqPath === "/v2/widget/view" && text.length > 4e3) {
         throw new Error("PAYLOAD_TOO_LARGE");
       }
@@ -719928,20 +720233,23 @@ var createApp = async (serverless = false) => {
       } catch {
         reqFormPath = "/";
       }
+      if (reqFormPath.startsWith("/v2/admin/") && !isAuthorizedAdminRequest(reqFormPath, request)) {
+        return {};
+      }
       const isPublicWidgetForm = reqFormPath === "/v2/ask" || reqFormPath === "/v2/widget/create-thread" || reqFormPath === "/v2/widget/view";
-      const maxFormPairs = reqFormPath === "/v2/ask" ? 32 : 12;
+      const maxFormPairs = isPublicWidgetForm ? reqFormPath === "/v2/ask" ? 32 : 12 : 256;
       if (isPublicWidgetForm) {
         const maxRawFormChars = reqFormPath === "/v2/widget/view" ? 2500 : reqFormPath === "/v2/widget/create-thread" ? 4500 : 16384;
         if (text.length > maxRawFormChars) {
           throw new Error("PAYLOAD_TOO_LARGE");
         }
-        let ampersands = 0;
-        for (let idx = 0; idx < text.length; idx++) {
-          if (text.charCodeAt(idx) === 38) {
-            ampersands++;
-            if (ampersands > maxFormPairs) {
-              throw new Error("PAYLOAD_TOO_LARGE");
-            }
+      }
+      let ampersands = 0;
+      for (let idx = 0; idx < text.length; idx++) {
+        if (text.charCodeAt(idx) === 38) {
+          ampersands++;
+          if (ampersands > maxFormPairs) {
+            throw new Error("PAYLOAD_TOO_LARGE");
           }
         }
       }
@@ -719950,7 +720258,7 @@ var createApp = async (serverless = false) => {
       const safeObj = {};
       for (const [k, v] of new URLSearchParams(text)) {
         pairCount++;
-        if (isPublicWidgetForm && pairCount > maxFormPairs) {
+        if (pairCount > maxFormPairs) {
           throw new Error("PAYLOAD_TOO_LARGE");
         }
         if (k === "__proto__" || k === "constructor" || k === "prototype") {
@@ -719965,7 +720273,11 @@ var createApp = async (serverless = false) => {
         }
         if (Object.prototype.hasOwnProperty.call(safeObj, k)) {
           const prev = safeObj[k];
-          safeObj[k] = Array.isArray(prev) ? [...prev, v] : [prev, v];
+          if (Array.isArray(prev)) {
+            prev.push(v);
+          } else {
+            safeObj[k] = [prev, v];
+          }
         } else {
           safeObj[k] = v;
         }

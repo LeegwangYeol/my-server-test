@@ -103,15 +103,18 @@ export const v1ChannelInfo = (app: any) => {
           error: "Access Token is required",
         }),
         maxResults: t.Optional(
-          t.Union([t.String(), t.Number()], {
+          t.Union([t.String(), t.Number(), t.Null()], {
             description: "Maximum results per page (0-50)",
             error: "maxResults must be between 0 and 50",
           }),
         ),
         pageToken: t.Optional(
-          t.String({
-            description: "Page token for pagination",
-          }),
+          t.Union([
+            t.String({
+              description: "Page token for pagination",
+            }),
+            t.Null(),
+          ]),
         ),
       }),
       response: {

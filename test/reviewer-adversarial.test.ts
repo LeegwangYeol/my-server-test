@@ -4978,4 +4978,561 @@ describe("Adversarial Reviewer Verification Suite", () => {
     expect(out.message).not.toContain("ya29.QuerySecret123");
     expect(out.message).toContain("[REDACTED]");
   });
+
+  it("VULN-79: application/x-www-form-urlencoded & multipart/form-data reject parameter-flooding bombs with HTTP 413 in O(1) without O(N^2) array-spread CPU hangs", async () => {
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    try {
+      process.env.ADMIN_TOKEN = "test-admin-v79";
+      const app = await createApp(true);
+
+      // 1. Non-widget route with 5,000 duplicate form-urlencoded keys fails fast with HTTP 413 (< 100ms, zero O(N^2) spread)
+      const floodBody = Array.from({ length: 5000 }, () => "dup=1").join("&");
+      const t0 = performance.now();
+      const formFloodRes = await app.handle(
+        new Request("http://localhost/v1/youtube/channel/info", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: floodBody,
+        }),
+      );
+      const elapsed = performance.now() - t0;
+      expect(formFloodRes.status).toBe(413);
+      expect(elapsed).toBeLessThan(200);
+
+      // 2. Legitimate <= 256-pair form body with duplicate keys preserves array in O(N)
+      const smallDup = Array.from({ length: 10 }, (_, i) => `tag=v${i}`).join("&");
+      const smallRes = await app.handle(
+        new Request("http://localhost/v1/youtube/channel/info", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: smallDup,
+        }),
+      );
+      expect(smallRes.status).toBe(422); // Reached schema validation cleanly (not 413)
+
+      // 3. Multipart upload with > 32 fields on /v2/admin/widgets/upload-icon -> HTTP 413
+      const fd = new FormData();
+      fd.append("widgetId", "test-wid");
+      for (let i = 0; i < 35; i++) {
+        fd.append("extra", `val-${i}`);
+      }
+      const mpFloodRes = await app.handle(
+        new Request("http://localhost/v2/admin/widgets/upload-icon", {
+          method: "POST",
+          headers: { "x-admin-token": "test-admin-v79" },
+          body: fd,
+        }),
+      );
+      expect(mpFloodRes.status).toBe(413);
+    } finally {
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+    }
+  });
+
+  it("VULN-80: /v2/admin/llm/generate returns 504 (never truncated 200 OK) on mid-stream deadline timeout, 499 on mid-stream client abort, rolls back failed remote image bytes in sharedBudget, and blocks rbndr.us / 1u.ms SSRF", async () => {
+    const { isBlockedRemoteImageHost } = await import(
+      "../src/endpoints/v2/llm-endpoints"
+    );
+    const { isValidWidgetIconUrl } = await import("../lib/url-guard");
+
+    expect(isBlockedRemoteImageHost("7f000001.c0a80001.rbndr.us")).toBe(true);
+    expect(isBlockedRemoteImageHost("make-127-0-0-1-rr.1u.ms")).toBe(true);
+    expect(isValidWidgetIconUrl("https://7f000001.c0a80001.rbndr.us/a.png")).toBe(false);
+    expect(isValidWidgetIconUrl("https://rebind.1u.ms/a.png")).toBe(false);
+
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    const prevProvider = process.env.LLM_PROVIDER;
+    const prevKey = process.env.LLM_API_KEY;
+    const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+    const prevGenTimeout = process.env.LLM_GENERATE_TIMEOUT_MS;
+    const origFetch = globalThis.fetch;
+
+    try {
+      process.env.ADMIN_TOKEN = "test-admin-v80";
+      process.env.LLM_PROVIDER = "gemini";
+      process.env.LLM_API_KEY = "AIzaMockKey80";
+      delete process.env.OPENROUTER_API_KEYS;
+      process.env.LLM_GENERATE_TIMEOUT_MS = "70";
+
+      let llmBehavior: "stall-after-partial" | "stall-until-client-abort" | "ok" =
+        "stall-after-partial";
+
+      globalThis.fetch = (async (input: any) => {
+        const u = String(typeof input === "string" ? input : input.url);
+        if (u.includes("cdn.example.com/fail-after-5mb")) {
+          // Streams 5MB into sharedBudget then resets mid-stream -> must roll back 5MB!
+          let step = 0;
+          const s = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              step++;
+              if (step === 1) {
+                const fiveMb = new Uint8Array(5 * 1024 * 1024);
+                fiveMb.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+                controller.enqueue(fiveMb);
+                return;
+              }
+              controller.error(new Error("ECONNRESET mid-image"));
+            },
+          });
+          return new Response(s, { status: 200, headers: { "content-type": "image/png" } });
+        }
+        if (u.includes("cdn.example.com/valid-4mb")) {
+          const fourMb = new Uint8Array(4 * 1024 * 1024);
+          fourMb.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+          return new Response(fourMb, { status: 200, headers: { "content-type": "image/png" } });
+        }
+        if (u.includes("generativelanguage.googleapis.com")) {
+          if (llmBehavior === "ok") {
+            return new Response(
+              'data: {"choices":[{"delta":{"content":"정상 완료"}}]}\n\ndata: [DONE]\n\n',
+              { status: 200, headers: { "content-type": "text/event-stream" } },
+            );
+          }
+          let sentFirst = false;
+          const stalledSse = new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              if (!sentFirst) {
+                sentFirst = true;
+                controller.enqueue(
+                  new TextEncoder().encode(
+                    'data: {"choices":[{"delta":{"content":"반쪽짜리 미완성 문장..."}}]}\n\n',
+                  ),
+                );
+                return;
+              }
+              await new Promise((r) => setTimeout(r, 500));
+            },
+          });
+          return new Response(stalledSse, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return origFetch(input);
+      }) as any;
+
+      const app = await createApp(true);
+
+      // 1. Mid-stream deadline timeout AFTER partial chunk returns HTTP 504 (NEVER truncated 200 OK!)
+      const timeoutRes = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v80",
+          },
+          body: JSON.stringify({ prompt: "긴 보고서 작성\uD800" }),
+        }),
+      );
+      expect(timeoutRes.status).toBe(504);
+      const timeoutJson = (await timeoutRes.json()) as any;
+      expect(timeoutJson.success).toBe(false);
+
+      // 2. Mid-stream client abort AFTER partial chunk returns HTTP 499 (NEVER truncated 200 OK!)
+      process.env.LLM_GENERATE_TIMEOUT_MS = "5000";
+      llmBehavior = "stall-until-client-abort";
+      const clientAc = new AbortController();
+      setTimeout(() => clientAc.abort(), 30);
+      const abortRes = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v80",
+          },
+          body: JSON.stringify({ prompt: "중단 테스트" }),
+          signal: clientAc.signal,
+        }),
+      );
+      expect(abortRes.status).toBe(499);
+
+      // 3. Failed 5MB image rolls back sharedBudget bytes so 2 valid 4MB sibling images (8MB <= 12MB) succeed with 200 OK instead of phantom 13MB -> 413!
+      llmBehavior = "ok";
+      const rollbackRes = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v80",
+          },
+          body: JSON.stringify({
+            prompt: "현장 사진 3장",
+            imageUrls: [
+              "https://cdn.example.com/fail-after-5mb",
+              "https://cdn.example.com/valid-4mb?1",
+              "https://cdn.example.com/valid-4mb?2",
+            ],
+          }),
+        }),
+      );
+      expect(rollbackRes.status).toBe(200);
+      const rollbackJson = (await rollbackRes.json()) as any;
+      expect(rollbackJson.success).toBe(true);
+      expect(rollbackJson.imagesUsed).toBe(2);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+      if (prevProvider === undefined) delete process.env.LLM_PROVIDER;
+      else process.env.LLM_PROVIDER = prevProvider;
+      if (prevKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = prevKey;
+      if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+      else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+      if (prevGenTimeout === undefined) delete process.env.LLM_GENERATE_TIMEOUT_MS;
+      else process.env.LLM_GENERATE_TIMEOUT_MS = prevGenTimeout;
+    }
+  });
+
+  it("VULN-81: UpstashRedisKeyStore reconciles L1 429 cooldowns observed during breaker-open windows back to Redis via RELEASE_KEY_LUA upon recovery", async () => {
+    const { MemoryKeyStore } = await import("../lib/llm/key-manager/stores/memory");
+    const { UpstashRedisKeyStore } = await import(
+      "../lib/llm/key-manager/stores/upstash-redis"
+    );
+    const origFetch = globalThis.fetch;
+
+    try {
+      let redisHealthy = true;
+      const luaEvals: any[][] = [];
+
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const u = String(typeof input === "string" ? input : input.url);
+        if (u.includes("mock-upstash-81.local")) {
+          if (!redisHealthy) {
+            return new Response("Upstash 503 Outage", { status: 503 });
+          }
+          if (u.endsWith("/pipeline")) {
+            const cmds = JSON.parse(String(init?.body ?? "[]"));
+            return new Response(
+              JSON.stringify(cmds.map(() => ({ result: "OK" }))),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (u.endsWith("/eval")) {
+            const parsed = JSON.parse(String(init?.body ?? "[]"));
+            luaEvals.push(parsed);
+            const script = String(parsed[0] ?? "");
+            if (script.includes("ERR_NO_KEYS_CONFIGURED")) {
+              return new Response(
+                JSON.stringify({ result: ["k-healthy-2", "k-healthy-2:1:nonce"] }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+            return new Response(JSON.stringify({ result: "OK" }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+        }
+        return origFetch(input, init);
+      }) as any;
+
+      const mem = new MemoryKeyStore();
+      const store = new UpstashRedisKeyStore("https://mock-upstash-81.local", "tok-81", {
+        timeoutMs: 50,
+        breakerDurationMs: 40,
+        memoryFallback: mem,
+      });
+      await store.syncKeys([
+        { id: "k-rl-1", apiKey: "sk-1", tier: 0, weight: 10, maxConcurrency: 5 },
+        { id: "k-healthy-2", apiKey: "sk-2", tier: 0, weight: 10, maxConcurrency: 5 },
+      ]);
+
+      // Trip Redis failure on releaseKey(429, 30_000ms) while Redis is temporarily returning 503
+      redisHealthy = false;
+      await store.releaseKey("k-rl-1", "lease-during-outage", 429, 30_000, "Retry-After 30s");
+
+      // Redis recovers -> next reserveKey() flushes the unexpired L1 429 cooldown to Redis via RELEASE_KEY_LUA
+      redisHealthy = true;
+      luaEvals.length = 0;
+      const lease = await store.reserveKey();
+      expect(lease?.keyId).toBe("k-healthy-2");
+      expect(
+        luaEvals.some(
+          (call) =>
+            call[2] === "openrouter:key:k-rl-1" &&
+            call[4] === 429 &&
+            typeof call[5] === "number" &&
+            call[5] >= 1000,
+        ),
+      ).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("VULN-82: /v2/admin/widgets/upsert, upsertWidget(), and YouTube paginated endpoints accept null optional fields without 422/TypeError crashes, and admin write DB failures return HTTP 500", async () => {
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    const prevSupaUrl = process.env.SUPABASE_URL;
+    const prevSupaKey = process.env.SUPABASE_SERVICE_KEY;
+    const realWidgetStore: any = await import("../lib/widget-store?real-v82" as any);
+    const { google } = await import("googleapis");
+    const origYoutube = google.youtube;
+    const origFetch = globalThis.fetch;
+
+    try {
+      process.env.ADMIN_TOKEN = "test-admin-v82";
+      process.env.SUPABASE_URL = "https://mock-supa-82.local";
+      process.env.SUPABASE_SERVICE_KEY = "mock-key-82";
+
+      let supaHealthy = true;
+      globalThis.fetch = (async (input: any) => {
+        const u = new URL(typeof input === "string" ? input : input.url);
+        if (u.hostname === "mock-supa-82.local") {
+          if (!supaHealthy) {
+            return new Response(JSON.stringify({ message: "DB unavailable" }), {
+              status: 500,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              id: "wid-null-safe",
+              name: "AI 도우미",
+              theme: "noir",
+              description: "",
+              welcome_message: "",
+              system_prompt: null,
+              suggested_questions: [],
+              icon_url: null,
+              chat_bubble_size: null,
+              is_deleted: false,
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return origFetch(input);
+      }) as any;
+
+      // 1a. Real upsertWidget() accepts null across all optional fields without TypeError
+      const directRes = await realWidgetStore.upsertWidget({
+        id: "wid-null-safe",
+        name: null,
+        theme: null,
+        description: null,
+        welcome_message: null,
+        system_prompt: null,
+        suggested_questions: null,
+        icon_url: null,
+        chat_bubble_size: null,
+      });
+      expect(directRes.row?.id).toBe("wid-null-safe");
+
+      const app = await createApp(true);
+
+      // 1b. /v2/admin/widgets/upsert TypeBox schema accepts null optional fields (never HTTP 422)
+      const upsertRes = await app.handle(
+        new Request("http://localhost/v2/admin/widgets/upsert", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v82",
+          },
+          body: JSON.stringify({
+            id: "wid-null-safe",
+            name: null,
+            theme: null,
+            description: null,
+            welcome_message: null,
+            system_prompt: null,
+            suggested_questions: null,
+            icon_url: null,
+            chat_bubble_size: null,
+          }),
+        }),
+      );
+      expect(upsertRes.status).not.toBe(422);
+      expect([200, 500]).toContain(upsertRes.status);
+
+      // 2. DB failure on real deleteWidget() returns false, and /v2/admin/threads/rename failure returns HTTP 500 instead of misleading HTTP 200
+      supaHealthy = false;
+      expect(await realWidgetStore.deleteWidget("wid-null-safe")).toBe(false);
+      const renameFailRes = await app.handle(
+        new Request("http://localhost/v2/admin/threads/rename", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "test-admin-v82",
+          },
+          body: JSON.stringify({
+            widgetId: "wid-null-safe",
+            threadId: "nonexistent-thread-82",
+            title: "Renamed",
+          }),
+        }),
+      );
+      expect(renameFailRes.status).toBe(500);
+
+      // 3. YouTube paginated endpoints accept pageToken: null & maxResults: null without HTTP 422
+      (google as any).youtube = () => ({
+        channels: {
+          list: async () => ({
+            data: { items: [], pageInfo: { totalResults: 0, resultsPerPage: 5 } },
+          }),
+        },
+        commentThreads: {
+          list: async () => ({
+            data: { items: [], pageInfo: { totalResults: 0, resultsPerPage: 20 } },
+          }),
+        },
+      });
+
+      const ytChanRes = await app.handle(
+        new Request("http://localhost/v1/youtube/channel/info", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            accessToken: "valid-tok-82",
+            maxResults: null,
+            pageToken: null,
+          }),
+        }),
+      );
+      expect(ytChanRes.status).toBe(200);
+
+      const ytCommentRes = await app.handle(
+        new Request("http://localhost/v1/youtube/comment/list", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            videoId: "vid-82",
+            accessToken: "valid-tok-82",
+            maxResults: null,
+            pageToken: null,
+            textFormat: null,
+            order: null,
+          }),
+        }),
+      );
+      expect(ytCommentRes.status).toBe(200);
+    } finally {
+      google.youtube = origYoutube;
+      globalThis.fetch = origFetch;
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+      if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSupaUrl;
+      if (prevSupaKey === undefined) delete process.env.SUPABASE_SERVICE_KEY;
+      else process.env.SUPABASE_SERVICE_KEY = prevSupaKey;
+    }
+  });
+
+  it("VULN-83: UpstashRedisKeyStore reconciles live fail-open ZSET leases on breaker recovery & deferred syncKeys without losing in-flight concurrency bounds", async () => {
+    const { UpstashRedisKeyStore } = await import(
+      "../lib/llm/key-manager/stores/upstash-redis"
+    );
+    const origFetch = globalThis.fetch;
+
+    try {
+      let redisHealthy = false;
+      const recordedPipelines: any[][][] = [];
+
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const u = String(typeof input === "string" ? input : input.url);
+        if (u.includes("mock-upstash-83.local")) {
+          if (!redisHealthy) {
+            return new Response("Upstash Outage", { status: 503 });
+          }
+          if (u.endsWith("/pipeline")) {
+            const cmds = JSON.parse(String(init?.body ?? "[]"));
+            recordedPipelines.push(cmds);
+            return new Response(
+              JSON.stringify(cmds.map(() => ({ result: "OK" }))),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (u.endsWith("/eval")) {
+            return new Response(
+              JSON.stringify({ result: ["k2-live", "k2-live:2:redis-lease"] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+        }
+        return origFetch(input, init);
+      }) as any;
+
+      const store = new UpstashRedisKeyStore("https://mock-upstash-83.local", "tok-83", {
+        breakerDurationMs: 25,
+      });
+      await store.syncKeys([
+        { id: "k1-rl", apiKey: "sk-1", accountId: "acc-1", tier: 0, weight: 10, maxConcurrency: 2 },
+        { id: "k2-live", apiKey: "sk-2", accountId: "acc-2", tier: 0, weight: 10, maxConcurrency: 2 },
+      ]);
+
+      // Cold-start Redis failed -> k1-rl hits 429 cooldown & k2-live holds an active SSE lease in L1
+      const r1 = await store.reserveKey();
+      expect(r1?.keyId).toBe("k1-rl");
+      await store.releaseKey("k1-rl", r1!.leaseToken, 429, 25_000, "Rate limit 429");
+
+      const r2 = await store.reserveKey();
+      expect(r2?.keyId).toBe("k2-live");
+      expect(await store.getActiveLeaseCount("k2-live")).toBe(1);
+
+      await new Promise((r) => setTimeout(r, 35));
+      redisHealthy = true;
+
+      const r3 = await store.reserveKey();
+      expect(r3?.keyId).toBe("k2-live");
+
+      const flatCmds = recordedPipelines.flat();
+      const zaddCmd = flatCmds.find(
+        (c) => c[0] === "ZADD" && c[1] === "openrouter:key:k2-live:leases",
+      );
+      expect(zaddCmd).toBeDefined();
+      expect(zaddCmd).toContain(r2!.leaseToken);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("VULN-84: Unauthenticated /v2/admin/* skips JSON/form parsing before 401, SSRF guards block SIIT IPv6 & localho.st/lacolhost.com, and redactUpstreamLlmError strips API keys", async () => {
+    const { isValidWidgetIconUrl } = await import("../lib/url-guard");
+    const { isBlockedRemoteImageHost } = await import("../src/endpoints/v2/llm-endpoints");
+    const { redactUpstreamLlmError } = await import("../src/endpoints/v2/widget-endpoints");
+
+    for (const badUrl of [
+      "https://[::ffff:0:127.0.0.1]/icon.png",
+      "https://[::ffff:0:169.254.169.254]/icon.png",
+      "https://[::0.0.0.2]/icon.png",
+      "https://localho.st/icon.png",
+      "https://sub.localho.st/icon.png",
+      "https://lacolhost.com/icon.png",
+      "https://api.lacolhost.com/icon.png",
+    ]) {
+      expect(isValidWidgetIconUrl(badUrl)).toBe(false);
+    }
+    expect(isBlockedRemoteImageHost("localho.st")).toBe(true);
+    expect(isBlockedRemoteImageHost("sub.localho.st")).toBe(true);
+    expect(isBlockedRemoteImageHost("lacolhost.com")).toBe(true);
+    expect(isBlockedRemoteImageHost("sub.lacolhost.com")).toBe(true);
+
+    const scrubbed = redactUpstreamLlmError(
+      "Upstream failed with Authorization: Bearer sk-or-v1-secret9876543210 and AIzaSyD1234567890abcdefghijklm and ?api_key=leak999",
+    );
+    expect(scrubbed).not.toContain("sk-or-v1-secret9876543210");
+    expect(scrubbed).not.toContain("AIzaSyD1234567890abcdefghijklm");
+    expect(scrubbed).not.toContain("leak999");
+    expect(scrubbed).toContain("[REDACTED]");
+
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    process.env.ADMIN_TOKEN = "test-admin-v84";
+    try {
+      const app = await createApp(true);
+      const resUnauth = await app.handle(
+        new Request("http://localhost/v2/admin/widgets/upsert", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: `{"id":"x","broken": "${"A".repeat(50_000)}`,
+        }),
+      );
+      expect(resUnauth.status).toBe(401);
+      expect(((await resUnauth.json()) as any).error).toBe("unauthorized");
+    } finally {
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+    }
+  });
 });
