@@ -2,6 +2,7 @@ import {
   calculateFullJitterBackoff,
   extractRetryAfterMs,
 } from "../../../../lib/queue/fallback-queue";
+import { sliceWellFormedUtf16 } from "../../../../lib/url-guard";
 
 const MAX_YOUTUBE_WAIT_MS = 2000;
 
@@ -99,16 +100,18 @@ export function handleYoutubeError(
       ? error.message.trim()
       : fallbackMessage;
   const sanitizedMsg =
-    rawMsg
-      .replace(/[\x00-\x1f\x7f]+/g, " ")
-      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
-      .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[REDACTED]")
-      .replace(/([?&]access_token=)[^&\s"']+/gi, "$1[REDACTED]")
-      .trim()
-      .slice(0, 500) || fallbackMessage;
+    sliceWellFormedUtf16(
+      rawMsg
+        .replace(/[\x00-\x1f\x7f]+/g, " ")
+        .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+        .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[REDACTED]")
+        .replace(/([?&]access_token=)[^&\s"']+/gi, "$1[REDACTED]")
+        .trim(),
+      500,
+    ) || fallbackMessage;
 
   console.error(
-    `[YouTube:${label}] status=${status ?? "ERR"} message=${sanitizedMsg.slice(0, 300)}`,
+    `[YouTube:${label}] status=${status ?? "ERR"} message=${sliceWellFormedUtf16(sanitizedMsg, 300)}`,
   );
 
   if (status === 429) {

@@ -2,12 +2,10 @@ import { t } from "elysia";
 import net from "net";
 import type { ChatContentPart, ChatMessage } from "../../../lib/llm";
 import { createRotatingOrConfiguredProvider } from "../../../lib/llm/factory";
+import { sliceWellFormedUtf16, toWellFormedUtf16 } from "../../../lib/url-guard";
 import { redactUpstreamLlmError, timingSafeMatch } from "./widget-endpoints";
 
-function toWellFormedString(raw: string): string {
-  const fn = (raw as unknown as { toWellFormed?: () => string }).toWellFormed;
-  return typeof fn === "function" ? fn.call(raw) : raw;
-}
+const toWellFormedString = toWellFormedUtf16;
 
 const MAX_SYSTEM_CHARS = 20_000;
 const MAX_PROMPT_CHARS = 30_000;
@@ -695,9 +693,14 @@ export const v2LlmEndpoints = async (app: any) => {
             if (typeof chunk === "string" && chunk.length > 0) {
               const remain = MAX_GENERATED_TEXT_CHARS - totalChars;
               if (remain <= 0) break;
-              const slice = chunk.length <= remain ? chunk : chunk.slice(0, remain);
-              chunks.push(slice);
-              totalChars += slice.length;
+              const slice =
+                chunk.length <= remain
+                  ? chunk
+                  : sliceWellFormedUtf16(chunk, remain);
+              if (slice.length > 0) {
+                chunks.push(slice);
+                totalChars += slice.length;
+              }
               if (totalChars >= MAX_GENERATED_TEXT_CHARS) break;
             }
           }
@@ -712,7 +715,7 @@ export const v2LlmEndpoints = async (app: any) => {
               error: `LLM generation timed out after ${llmTimeoutMs}ms`,
             };
           }
-          const text = chunks.join("").trim();
+          const text = toWellFormedString(chunks.join("")).trim();
           if (!text) {
             set.status = 502;
             return { success: false, error: "LLM returned empty text" };

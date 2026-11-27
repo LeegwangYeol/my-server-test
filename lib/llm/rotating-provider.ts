@@ -511,7 +511,11 @@ export class RotatingLLMProvider implements LLMProvider {
         });
       }
     } catch {
-      await store.releaseKey(keyId, leaseToken, statusCode, cooldownMs, errorMessage);
+      try {
+        await store.releaseKey(keyId, leaseToken, statusCode, cooldownMs, errorMessage);
+      } catch (releaseErr) {
+        console.warn("[RotatingLLMProvider] safeRelease failed:", releaseErr);
+      }
     }
   }
 }

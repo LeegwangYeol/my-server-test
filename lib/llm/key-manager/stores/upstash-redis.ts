@@ -17,6 +17,7 @@ import {
   ACKNOWLEDGE_HANDSHAKE_LUA,
   RELEASE_KEY_LUA,
 } from '../lua/scripts';
+import { sliceWellFormedUtf16 } from '../../../url-guard';
 
 export interface UpstashRedisOptions {
   timeoutMs?: number;
@@ -80,6 +81,17 @@ export class UpstashRedisKeyStore implements IKeyStore {
    * reconciled in the single `flushPendingExhaustionsToRedis` pipeline upon recovery.
    */
   private readonly pendingFailOpenLeaseKeys = new Set<string>();
+  /**
+   * Lease tokens released in L1 while Redis was unreachable or breaker-open,
+   * flushed as atomic `ZREM` commands upon recovery so Redis never retains ghost
+   * ZSET leases for up to 45s after 200/499 completion.
+   */
+  private readonly pendingLeaseRemovals = new Map<string, Set<string>>();
+  /**
+   * Canary tokens that graduated `WARMUP -> ACTIVE` in L1 while Redis was unreachable
+   * or breaker-open, reconciled via `ACKNOWLEDGE_HANDSHAKE_LUA` upon recovery.
+   */
+  private readonly pendingCanaryGraduations = new Map<string, string>();
 
   constructor(
     urlOrConfig: string | UpstashRedisConfig,
@@ -231,7 +243,11 @@ export class UpstashRedisKeyStore implements IKeyStore {
   public async acknowledgeHandshake(keyId: string, leaseToken: string): Promise<boolean> {
     if (this.isStorageBreakerOpen()) {
       this.needsL1Reconcile = true;
-      return this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+      const graduated = await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+      if (graduated) {
+        this.pendingCanaryGraduations.set(keyId, leaseToken);
+      }
+      return graduated;
     }
 
     try {
@@ -241,6 +257,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
         [leaseToken]
       );
       this.recordSuccess();
+      this.pendingCanaryGraduations.delete(keyId);
 
       // Mirror graduation to memory fallback
       await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
@@ -248,7 +265,11 @@ export class UpstashRedisKeyStore implements IKeyStore {
     } catch (err) {
       this.needsL1Reconcile = true;
       this.recordFailure(err);
-      return this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+      const graduated = await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+      if (graduated) {
+        this.pendingCanaryGraduations.set(keyId, leaseToken);
+      }
+      return graduated;
     }
   }
 
@@ -276,8 +297,23 @@ export class UpstashRedisKeyStore implements IKeyStore {
       errMsg = errorMessage ?? '';
     }
 
+    const clearPendingGraduationOnError = () => {
+      if (
+        statusCode === 429 ||
+        statusCode === 402 ||
+        statusCode === 401 ||
+        statusCode === 403 ||
+        statusCode >= 500 ||
+        statusCode === 408
+      ) {
+        this.pendingCanaryGraduations.delete(keyId);
+      }
+    };
+
     if (this.isStorageBreakerOpen()) {
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
+      this.queueLeaseRemoval(keyId, leaseToken);
+      clearPendingGraduationOnError();
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
       this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
       return;
@@ -295,15 +331,22 @@ export class UpstashRedisKeyStore implements IKeyStore {
       await this.evalLua(
         RELEASE_KEY_LUA,
         [`openrouter:key:${keyId}`],
-        [leaseToken, safeStatus, safeCooldown, errMsg.slice(0, 200)]
+        [leaseToken, safeStatus, safeCooldown, sliceWellFormedUtf16(errMsg, 200)]
       );
       this.recordSuccess();
+      const remSet = this.pendingLeaseRemovals.get(keyId);
+      if (remSet) {
+        remSet.delete(leaseToken);
+        if (remSet.size === 0) this.pendingLeaseRemovals.delete(keyId);
+      }
 
       // Mirror release to memory fallback
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
     } catch (err) {
       this.recordFailure(err);
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
+      this.queueLeaseRemoval(keyId, leaseToken);
+      clearPendingGraduationOnError();
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
       this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
     }
@@ -318,6 +361,9 @@ export class UpstashRedisKeyStore implements IKeyStore {
     }
 
     try {
+      if (this.pendingLeaseRemovals.has(keyId) || this.pendingFailOpenLeaseKeys.has(keyId)) {
+        await this.flushPendingExhaustionsToRedis();
+      }
       const now = Date.now();
       const zsetKey = `openrouter:key:${keyId}:leases`;
       const pipeline = [
@@ -396,6 +442,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
     const sibling402Ids: string[] = [];
     this.pendingPermanentExhaustions.delete(keyId);
     this.pendingCooldownReconciliations.delete(keyId);
+    this.pendingCanaryGraduations.delete(keyId);
     if (accountId) {
       for (const st of statesBefore) {
         if (st.accountId === accountId) {
@@ -410,6 +457,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
           ) {
             sibling402Ids.push(st.id);
             this.pendingCooldownReconciliations.delete(st.id);
+            this.pendingCanaryGraduations.delete(st.id);
           }
         }
       }
@@ -453,7 +501,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
             'last_error_code',
             String(st.lastStatusCode ?? 402),
             'last_error_message',
-            (st.lastErrorMessage ?? 'Exhausted').slice(0, 200),
+            sliceWellFormedUtf16(st.lastErrorMessage ?? 'Exhausted', 200),
           ]);
           if (st.lastStatusCode === 402 && st.accountId && !brokenAccounts.has(st.accountId)) {
             brokenAccounts.add(st.accountId);
@@ -598,6 +646,16 @@ export class UpstashRedisKeyStore implements IKeyStore {
     return runSync;
   }
 
+  private queueLeaseRemoval(keyId: string, leaseToken: string): void {
+    if (!keyId || !leaseToken) return;
+    let set = this.pendingLeaseRemovals.get(keyId);
+    if (!set) {
+      set = new Set<string>();
+      this.pendingLeaseRemovals.set(keyId, set);
+    }
+    set.add(leaseToken);
+  }
+
   private queueCooldownReconciliationIfNeeded(keyId: string, statusCode: number): void {
     if (statusCode === 429 || statusCode >= 500 || statusCode === 408) {
       this.pendingCooldownReconciliations.add(keyId);
@@ -640,7 +698,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
     }
     this.pendingPermanentExhaustions.set(keyId, {
       statusCode,
-      errMsg: errMsg.slice(0, 200),
+      errMsg: sliceWellFormedUtf16(errMsg, 200),
     });
   }
 
@@ -649,7 +707,9 @@ export class UpstashRedisKeyStore implements IKeyStore {
       this.pendingPermanentExhaustions.size === 0 &&
       this.pendingActiveResets.size === 0 &&
       this.pendingCooldownReconciliations.size === 0 &&
-      this.pendingFailOpenLeaseKeys.size === 0
+      this.pendingFailOpenLeaseKeys.size === 0 &&
+      this.pendingLeaseRemovals.size === 0 &&
+      this.pendingCanaryGraduations.size === 0
     ) {
       return;
     }
@@ -662,11 +722,20 @@ export class UpstashRedisKeyStore implements IKeyStore {
       const snapshot = new Map(this.pendingPermanentExhaustions);
       const snapshotCooldowns = new Set(this.pendingCooldownReconciliations);
       const snapshotLeaseKeys = new Set(this.pendingFailOpenLeaseKeys);
+      const snapshotRemovals = new Map<string, Set<string>>();
+      for (const [remKeyId, remSet] of this.pendingLeaseRemovals.entries()) {
+        if (remSet.size > 0) {
+          snapshotRemovals.set(remKeyId, new Set(remSet));
+        }
+      }
+      const snapshotGraduations = new Map(this.pendingCanaryGraduations);
       if (
         snapshot.size === 0 &&
         snapshotResets.size === 0 &&
         snapshotCooldowns.size === 0 &&
-        snapshotLeaseKeys.size === 0
+        snapshotLeaseKeys.size === 0 &&
+        snapshotRemovals.size === 0 &&
+        snapshotGraduations.size === 0
       ) {
         return;
       }
@@ -675,9 +744,16 @@ export class UpstashRedisKeyStore implements IKeyStore {
       const stateMap = new Map(states.map((s) => [s.id, s]));
       const pipeline: any[][] = [];
 
-      if (snapshotLeaseKeys.size > 0) {
+      if (snapshotLeaseKeys.size > 0 || snapshotRemovals.size > 0) {
         const nowLeaseMs = Date.now();
         const activeLeases = this.memoryFallback.getActiveLeasesSnapshot();
+        for (const [remKeyId, remTokens] of snapshotRemovals.entries()) {
+          const liveTokens = new Set((activeLeases.get(remKeyId) ?? []).map((e) => e.token));
+          const zremTokens = Array.from(remTokens).filter((t) => !liveTokens.has(t));
+          if (zremTokens.length > 0) {
+            pipeline.push(['ZREM', `openrouter:key:${remKeyId}:leases`, ...zremTokens]);
+          }
+        }
         for (const leaseKeyId of snapshotLeaseKeys) {
           const entries = activeLeases.get(leaseKeyId);
           if (!entries || entries.length === 0) continue;
@@ -812,11 +888,31 @@ export class UpstashRedisKeyStore implements IKeyStore {
               `reconcile:${cdKeyId}:${nowMs}`,
               syncStatus,
               remainMs,
-              (st.lastErrorMessage ?? 'Reconciled L1 cooldown').slice(0, 200),
+              sliceWellFormedUtf16(st.lastErrorMessage ?? 'Reconciled L1 cooldown', 200),
             ]
           );
         }
         this.pendingCooldownReconciliations.delete(cdKeyId);
+      }
+
+      // 4. Reconcile canary graduations (WARMUP -> ACTIVE) that occurred in L1 while Redis was unavailable
+      for (const [gradKeyId, canaryToken] of snapshotGraduations.entries()) {
+        const st = stateMap.get(gradKeyId);
+        if (
+          st &&
+          st.status === 'ACTIVE' &&
+          !snapshot.has(gradKeyId) &&
+          !snapshotCooldowns.has(gradKeyId)
+        ) {
+          await this.evalLua(
+            ACKNOWLEDGE_HANDSHAKE_LUA,
+            [`openrouter:key:${gradKeyId}`],
+            [canaryToken]
+          );
+        }
+        if (this.pendingCanaryGraduations.get(gradKeyId) === canaryToken) {
+          this.pendingCanaryGraduations.delete(gradKeyId);
+        }
       }
 
       // Only delete entries whose exact reference was included in this snapshot,
@@ -833,6 +929,17 @@ export class UpstashRedisKeyStore implements IKeyStore {
       }
       for (const leaseKeyId of snapshotLeaseKeys) {
         this.pendingFailOpenLeaseKeys.delete(leaseKeyId);
+      }
+      for (const [remKeyId, flushedTokens] of snapshotRemovals.entries()) {
+        const liveSet = this.pendingLeaseRemovals.get(remKeyId);
+        if (liveSet) {
+          for (const tok of flushedTokens) {
+            liveSet.delete(tok);
+          }
+          if (liveSet.size === 0) {
+            this.pendingLeaseRemovals.delete(remKeyId);
+          }
+        }
       }
       this.needsL1Reconcile = false;
     })().finally(() => {

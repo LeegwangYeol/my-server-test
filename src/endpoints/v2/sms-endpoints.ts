@@ -1,5 +1,6 @@
 import { t } from "elysia";
 import { isSmsConfigured, sendSms, activeProvider } from "../../../lib/sms";
+import { toWellFormedUtf16 } from "../../../lib/url-guard";
 
 /**
  * v2 SMS endpoints — server-side text messaging.
@@ -53,7 +54,9 @@ export const v2SmsEndpoints = async (app: any) => {
         // 전화번호는 공백/하이픈을 제거해 전달 (예: "010-1234-5678" → "01012345678").
         const rawTo = (body?.to ?? "").trim();
         const to = rawTo.replace(/[\s-]/g, "");
-        const text = String(body?.text ?? "").replace(/\x00+/g, "").trim();
+        const text = toWellFormedUtf16(String(body?.text ?? ""))
+          .replace(/\x00+/g, "")
+          .trim();
 
         if (!rawTo || !to) {
           set.status = 400;

@@ -653,8 +653,15 @@ export const createApp = async (serverless = false) => {
           return parsed;
         }
         // Non-upload routes must never buffer >1MB multipart streams
-        const mpText = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
         const normMpPath = normalizePathname(pathname);
+        if (
+          normMpPath.startsWith("/v2/admin/") &&
+          !isAuthorizedAdminRequest(normMpPath, request)
+        ) {
+          await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
+          return {};
+        }
+        const mpText = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
         if (
           mpText.length > 0 &&
           (normMpPath === "/v2/ask" ||
@@ -800,6 +807,21 @@ export const createApp = async (serverless = false) => {
       }
 
       if (mediaType === "text/plain") {
+        let reqPlainPath = "/";
+        try {
+          reqPlainPath = normalizePathname(
+            new URL(request.url, "http://localhost").pathname,
+          );
+        } catch {
+          reqPlainPath = "/";
+        }
+        if (
+          reqPlainPath.startsWith("/v2/admin/") &&
+          !isAuthorizedAdminRequest(reqPlainPath, request)
+        ) {
+          await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
+          return {};
+        }
         const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
         if (!text) return undefined;
         return text;
@@ -883,6 +905,21 @@ export const createApp = async (serverless = false) => {
       }
 
       if (request.body) {
+        let reqOtherPath = "/";
+        try {
+          reqOtherPath = normalizePathname(
+            new URL(request.url, "http://localhost").pathname,
+          );
+        } catch {
+          reqOtherPath = "/";
+        }
+        if (
+          reqOtherPath.startsWith("/v2/admin/") &&
+          !isAuthorizedAdminRequest(reqOtherPath, request)
+        ) {
+          await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
+          return {};
+        }
         const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
         if (!text) return undefined;
         return text;

@@ -702166,6 +702166,130 @@ function getQueuedMessagesForThreads(threadIds) {
   return results;
 }
 
+// lib/url-guard.ts
+var import_net = __toESM(require("net"));
+function isPrivateOrReservedIpv4Octets(a, b, c = 0) {
+  return a === 0 || a === 10 || a === 127 || a === 100 && b >= 64 && b <= 127 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 0 && (c === 0 || c === 2) || a === 192 && b === 168 || a === 198 && (b === 18 || b === 19 || b === 51 && c === 100) || a === 203 && b === 0 && c === 113 || a >= 224;
+}
+function isBlockedPrivateOrInternalHost(rawHost, options) {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "").replace(/\.+$/, "");
+  if (!host) return true;
+  if (!host.includes(".") && !host.includes(":")) return true;
+  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "instance-data" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me") || host === "localho.st" || host.endsWith(".localho.st") || host === "lacolhost.com" || host.endsWith(".lacolhost.com") || host === "rbndr.us" || host.endsWith(".rbndr.us") || host === "1u.ms" || host.endsWith(".1u.ms")) {
+    return true;
+  }
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(host)) {
+    if (!import_net.default.isIPv4(host)) return true;
+    const parts = host.split(".").map((x) => Number(x));
+    return isPrivateOrReservedIpv4Octets(parts[0], parts[1], parts[2]);
+  }
+  if (/^[0-9.]+$/.test(host)) {
+    if (!import_net.default.isIPv4(host)) return true;
+    const parts = host.split(".").map((x) => Number(x));
+    return isPrivateOrReservedIpv4Octets(parts[0], parts[1], parts[2]);
+  }
+  if (host.includes(":") || import_net.default.isIPv6(host)) {
+    if (options?.blockAllIpv6) return true;
+    if (host === "::" || host === "::1" || /^::0*[0-9a-f]{1,4}$/.test(host) || /^(?:0+:){7}[0-9a-f]{1,4}$/.test(host) || /^fe[89ab][0-9a-f]:/.test(host) || /^fe[cdef][0-9a-f]:/.test(host) || /^ff[0-9a-f]{2}:/.test(host) || host.startsWith("fc") || host.startsWith("fd") || /^0*64:ff9b:/i.test(host) || host.startsWith("100::") || host.startsWith("2001::") || /^2001:0+:/i.test(host) || /^2001:0*2:/i.test(host) || /^2001:0*2[0-9a-f]:/i.test(host) || /^2001:0*db8(?::|$)/i.test(host) || /^3fff:(?::|0*[0-9a-f]{1,3}(?::|$))/i.test(host)) {
+      return true;
+    }
+    const sixToFour = host.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/);
+    if (sixToFour) {
+      const hi = parseInt(sixToFour[1], 16);
+      const lo = parseInt(sixToFour[2], 16);
+      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
+    }
+    const mappedDotted = host.match(
+      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?|(?:0+:){5,6})(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
+    );
+    if (mappedDotted) {
+      return isPrivateOrReservedIpv4Octets(
+        Number(mappedDotted[1]),
+        Number(mappedDotted[2]),
+        Number(mappedDotted[3])
+      );
+    }
+    const mappedHex = host.match(
+      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?|(?:0+:){5,6})([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
+    );
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
+    }
+  }
+  return false;
+}
+function isValidWidgetIconUrl(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  if (/[\s<>"'`\\\x00-\x1f\x7f]/.test(trimmed)) return false;
+  if (trimmed.startsWith("//")) return false;
+  if (trimmed.startsWith("/")) {
+    try {
+      const resolved = new URL(trimmed, "https://relative.tokki.local");
+      return resolved.origin === "https://relative.tokki.local";
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname) && !parsed.username && !parsed.password && !isBlockedPrivateOrInternalHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+function isValidWidgetBubbleSize(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 32) return false;
+  const match = trimmed.match(/^(\d+(?:\.\d+)?)(px|rem|em)?$/i);
+  if (!match) return false;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num)) return false;
+  const unit = (match[2] ?? "px").toLowerCase();
+  if (unit === "rem" || unit === "em") {
+    return num >= 1.5 && num <= 10;
+  }
+  return num >= 24 && num <= 160;
+}
+function toWellFormedUtf16(raw) {
+  const fn = raw.toWellFormed;
+  if (typeof fn === "function") {
+    return fn.call(raw);
+  }
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 55296 && code <= 56319) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 56320 && next <= 57343) {
+        out += raw.slice(i, i + 2);
+        i++;
+      } else {
+        out += "\uFFFD";
+      }
+    } else if (code >= 56320 && code <= 57343) {
+      out += "\uFFFD";
+    } else {
+      out += raw[i];
+    }
+  }
+  return out;
+}
+function sliceWellFormedUtf16(raw, maxUnits) {
+  const safeMax = Number.isFinite(maxUnits) ? Math.max(0, Math.floor(maxUnits)) : 0;
+  if (safeMax === 0 || !raw) return "";
+  const clean = toWellFormedUtf16(raw);
+  if (clean.length <= safeMax) return clean;
+  const sliced = clean.slice(0, safeMax);
+  const last = sliced.charCodeAt(sliced.length - 1);
+  if (last >= 55296 && last <= 56319) {
+    return sliced.slice(0, -1);
+  }
+  return sliced;
+}
+
 // src/endpoints/v1/youtube/yt-client.ts
 var MAX_YOUTUBE_WAIT_MS = 2e3;
 function sanitizeYoutubeAccessToken(raw) {
@@ -702225,9 +702349,12 @@ async function executeYoutubeWithRetry(action, maxRetries = 2, only429 = false) 
 function handleYoutubeError(label, error, set, fallbackMessage) {
   const status2 = extractYoutubeStatusCode(error);
   const rawMsg = typeof error?.message === "string" && error.message.trim() ? error.message.trim() : fallbackMessage;
-  const sanitizedMsg = rawMsg.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]+/g, "[REDACTED]").replace(/([?&]access_token=)[^&\s"']+/gi, "$1[REDACTED]").trim().slice(0, 500) || fallbackMessage;
+  const sanitizedMsg = sliceWellFormedUtf16(
+    rawMsg.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]+/g, "[REDACTED]").replace(/([?&]access_token=)[^&\s"']+/gi, "$1[REDACTED]").trim(),
+    500
+  ) || fallbackMessage;
   console.error(
-    `[YouTube:${label}] status=${status2 ?? "ERR"} message=${sanitizedMsg.slice(0, 300)}`
+    `[YouTube:${label}] status=${status2 ?? "ERR"} message=${sliceWellFormedUtf16(sanitizedMsg, 300)}`
   );
   if (status2 === 429) {
     set.status = 429;
@@ -713961,7 +714088,11 @@ var RotatingLLMProvider = class {
         });
       }
     } catch {
-      await store.releaseKey(keyId, leaseToken, statusCode, cooldownMs, errorMessage);
+      try {
+        await store.releaseKey(keyId, leaseToken, statusCode, cooldownMs, errorMessage);
+      } catch (releaseErr) {
+        console.warn("[RotatingLLMProvider] safeRelease failed:", releaseErr);
+      }
     }
   }
 };
@@ -714296,6 +714427,17 @@ var UpstashRedisKeyStore = class {
      * reconciled in the single `flushPendingExhaustionsToRedis` pipeline upon recovery.
      */
     this.pendingFailOpenLeaseKeys = /* @__PURE__ */ new Set();
+    /**
+     * Lease tokens released in L1 while Redis was unreachable or breaker-open,
+     * flushed as atomic `ZREM` commands upon recovery so Redis never retains ghost
+     * ZSET leases for up to 45s after 200/499 completion.
+     */
+    this.pendingLeaseRemovals = /* @__PURE__ */ new Map();
+    /**
+     * Canary tokens that graduated `WARMUP -> ACTIVE` in L1 while Redis was unreachable
+     * or breaker-open, reconciled via `ACKNOWLEDGE_HANDSHAKE_LUA` upon recovery.
+     */
+    this.pendingCanaryGraduations = /* @__PURE__ */ new Map();
     if (typeof urlOrConfig === "object") {
       const defConc = typeof urlOrConfig.defaultMaxConcurrency === "number" && Number.isFinite(urlOrConfig.defaultMaxConcurrency) && urlOrConfig.defaultMaxConcurrency >= 1 ? Math.floor(urlOrConfig.defaultMaxConcurrency) : 5;
       this.restUrl = urlOrConfig.restUrl.replace(/\/$/, "");
@@ -714403,7 +714545,11 @@ var UpstashRedisKeyStore = class {
   async acknowledgeHandshake(keyId, leaseToken) {
     if (this.isStorageBreakerOpen()) {
       this.needsL1Reconcile = true;
-      return this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+      const graduated = await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+      if (graduated) {
+        this.pendingCanaryGraduations.set(keyId, leaseToken);
+      }
+      return graduated;
     }
     try {
       const res = await this.evalLua(
@@ -714412,12 +714558,17 @@ var UpstashRedisKeyStore = class {
         [leaseToken]
       );
       this.recordSuccess();
+      this.pendingCanaryGraduations.delete(keyId);
       await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
       return res === "GRADUATED_ACTIVE";
     } catch (err) {
       this.needsL1Reconcile = true;
       this.recordFailure(err);
-      return this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+      const graduated = await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+      if (graduated) {
+        this.pendingCanaryGraduations.set(keyId, leaseToken);
+      }
+      return graduated;
     }
   }
   /**
@@ -714436,8 +714587,15 @@ var UpstashRedisKeyStore = class {
       cooldown = cooldownMs ?? 0;
       errMsg = errorMessage ?? "";
     }
+    const clearPendingGraduationOnError = () => {
+      if (statusCode === 429 || statusCode === 402 || statusCode === 401 || statusCode === 403 || statusCode >= 500 || statusCode === 408) {
+        this.pendingCanaryGraduations.delete(keyId);
+      }
+    };
     if (this.isStorageBreakerOpen()) {
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
+      this.queueLeaseRemoval(keyId, leaseToken);
+      clearPendingGraduationOnError();
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
       this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
       return;
@@ -714448,13 +714606,20 @@ var UpstashRedisKeyStore = class {
       await this.evalLua(
         RELEASE_KEY_LUA,
         [`openrouter:key:${keyId}`],
-        [leaseToken, safeStatus, safeCooldown, errMsg.slice(0, 200)]
+        [leaseToken, safeStatus, safeCooldown, sliceWellFormedUtf16(errMsg, 200)]
       );
       this.recordSuccess();
+      const remSet = this.pendingLeaseRemovals.get(keyId);
+      if (remSet) {
+        remSet.delete(leaseToken);
+        if (remSet.size === 0) this.pendingLeaseRemovals.delete(keyId);
+      }
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
     } catch (err) {
       this.recordFailure(err);
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
+      this.queueLeaseRemoval(keyId, leaseToken);
+      clearPendingGraduationOnError();
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
       this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
     }
@@ -714467,6 +714632,9 @@ var UpstashRedisKeyStore = class {
       return this.memoryFallback.getActiveLeaseCount(keyId);
     }
     try {
+      if (this.pendingLeaseRemovals.has(keyId) || this.pendingFailOpenLeaseKeys.has(keyId)) {
+        await this.flushPendingExhaustionsToRedis();
+      }
       const now = Date.now();
       const zsetKey = `openrouter:key:${keyId}:leases`;
       const pipeline = [
@@ -714537,6 +714705,7 @@ var UpstashRedisKeyStore = class {
     const sibling402Ids = [];
     this.pendingPermanentExhaustions.delete(keyId);
     this.pendingCooldownReconciliations.delete(keyId);
+    this.pendingCanaryGraduations.delete(keyId);
     if (accountId) {
       for (const st of statesBefore) {
         if (st.accountId === accountId) {
@@ -714547,6 +714716,7 @@ var UpstashRedisKeyStore = class {
           if (st.id !== keyId && st.status === "EXHAUSTED" && st.lastStatusCode === 402) {
             sibling402Ids.push(st.id);
             this.pendingCooldownReconciliations.delete(st.id);
+            this.pendingCanaryGraduations.delete(st.id);
           }
         }
       }
@@ -714585,7 +714755,7 @@ var UpstashRedisKeyStore = class {
             "last_error_code",
             String(st.lastStatusCode ?? 402),
             "last_error_message",
-            (st.lastErrorMessage ?? "Exhausted").slice(0, 200)
+            sliceWellFormedUtf16(st.lastErrorMessage ?? "Exhausted", 200)
           ]);
           if (st.lastStatusCode === 402 && st.accountId && !brokenAccounts.has(st.accountId)) {
             brokenAccounts.add(st.accountId);
@@ -714716,6 +714886,15 @@ var UpstashRedisKeyStore = class {
     this.inflightSyncFlush = runSync;
     return runSync;
   }
+  queueLeaseRemoval(keyId, leaseToken) {
+    if (!keyId || !leaseToken) return;
+    let set = this.pendingLeaseRemovals.get(keyId);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      this.pendingLeaseRemovals.set(keyId, set);
+    }
+    set.add(leaseToken);
+  }
   queueCooldownReconciliationIfNeeded(keyId, statusCode) {
     if (statusCode === 429 || statusCode >= 500 || statusCode === 408) {
       this.pendingCooldownReconciliations.add(keyId);
@@ -714747,11 +714926,11 @@ var UpstashRedisKeyStore = class {
     }
     this.pendingPermanentExhaustions.set(keyId, {
       statusCode,
-      errMsg: errMsg.slice(0, 200)
+      errMsg: sliceWellFormedUtf16(errMsg, 200)
     });
   }
   async flushPendingExhaustionsToRedis() {
-    if (this.pendingPermanentExhaustions.size === 0 && this.pendingActiveResets.size === 0 && this.pendingCooldownReconciliations.size === 0 && this.pendingFailOpenLeaseKeys.size === 0) {
+    if (this.pendingPermanentExhaustions.size === 0 && this.pendingActiveResets.size === 0 && this.pendingCooldownReconciliations.size === 0 && this.pendingFailOpenLeaseKeys.size === 0 && this.pendingLeaseRemovals.size === 0 && this.pendingCanaryGraduations.size === 0) {
       return;
     }
     if (this.inflightExhaustionFlush) {
@@ -714762,15 +714941,29 @@ var UpstashRedisKeyStore = class {
       const snapshot = new Map(this.pendingPermanentExhaustions);
       const snapshotCooldowns = new Set(this.pendingCooldownReconciliations);
       const snapshotLeaseKeys = new Set(this.pendingFailOpenLeaseKeys);
-      if (snapshot.size === 0 && snapshotResets.size === 0 && snapshotCooldowns.size === 0 && snapshotLeaseKeys.size === 0) {
+      const snapshotRemovals = /* @__PURE__ */ new Map();
+      for (const [remKeyId, remSet] of this.pendingLeaseRemovals.entries()) {
+        if (remSet.size > 0) {
+          snapshotRemovals.set(remKeyId, new Set(remSet));
+        }
+      }
+      const snapshotGraduations = new Map(this.pendingCanaryGraduations);
+      if (snapshot.size === 0 && snapshotResets.size === 0 && snapshotCooldowns.size === 0 && snapshotLeaseKeys.size === 0 && snapshotRemovals.size === 0 && snapshotGraduations.size === 0) {
         return;
       }
       const states = await this.memoryFallback.getAllStates();
       const stateMap = new Map(states.map((s) => [s.id, s]));
       const pipeline = [];
-      if (snapshotLeaseKeys.size > 0) {
+      if (snapshotLeaseKeys.size > 0 || snapshotRemovals.size > 0) {
         const nowLeaseMs = Date.now();
         const activeLeases = this.memoryFallback.getActiveLeasesSnapshot();
+        for (const [remKeyId, remTokens] of snapshotRemovals.entries()) {
+          const liveTokens = new Set((activeLeases.get(remKeyId) ?? []).map((e) => e.token));
+          const zremTokens = Array.from(remTokens).filter((t2) => !liveTokens.has(t2));
+          if (zremTokens.length > 0) {
+            pipeline.push(["ZREM", `openrouter:key:${remKeyId}:leases`, ...zremTokens]);
+          }
+        }
         for (const leaseKeyId of snapshotLeaseKeys) {
           const entries = activeLeases.get(leaseKeyId);
           if (!entries || entries.length === 0) continue;
@@ -714885,11 +715078,24 @@ var UpstashRedisKeyStore = class {
               `reconcile:${cdKeyId}:${nowMs}`,
               syncStatus,
               remainMs,
-              (st.lastErrorMessage ?? "Reconciled L1 cooldown").slice(0, 200)
+              sliceWellFormedUtf16(st.lastErrorMessage ?? "Reconciled L1 cooldown", 200)
             ]
           );
         }
         this.pendingCooldownReconciliations.delete(cdKeyId);
+      }
+      for (const [gradKeyId, canaryToken] of snapshotGraduations.entries()) {
+        const st = stateMap.get(gradKeyId);
+        if (st && st.status === "ACTIVE" && !snapshot.has(gradKeyId) && !snapshotCooldowns.has(gradKeyId)) {
+          await this.evalLua(
+            ACKNOWLEDGE_HANDSHAKE_LUA,
+            [`openrouter:key:${gradKeyId}`],
+            [canaryToken]
+          );
+        }
+        if (this.pendingCanaryGraduations.get(gradKeyId) === canaryToken) {
+          this.pendingCanaryGraduations.delete(gradKeyId);
+        }
       }
       for (const [resetKeyId, flushedReset] of snapshotResets.entries()) {
         if (this.pendingActiveResets.get(resetKeyId) === flushedReset) {
@@ -714903,6 +715109,17 @@ var UpstashRedisKeyStore = class {
       }
       for (const leaseKeyId of snapshotLeaseKeys) {
         this.pendingFailOpenLeaseKeys.delete(leaseKeyId);
+      }
+      for (const [remKeyId, flushedTokens] of snapshotRemovals.entries()) {
+        const liveSet = this.pendingLeaseRemovals.get(remKeyId);
+        if (liveSet) {
+          for (const tok of flushedTokens) {
+            liveSet.delete(tok);
+          }
+          if (liveSet.size === 0) {
+            this.pendingLeaseRemovals.delete(remKeyId);
+          }
+        }
       }
       this.needsL1Reconcile = false;
     })().finally(() => {
@@ -715552,7 +715769,7 @@ async function appendMessage(threadId, role, content, options) {
   if (!tid || tid.length > MAX_STORE_ID_CHARS || /[\x00-\x1f\x7f]/.test(tid)) {
     return false;
   }
-  const safeContent = String(content ?? "").replace(/\x00+/g, "");
+  const safeContent = toWellFormedUtf16(String(content ?? "")).replace(/\x00+/g, "");
   if (!safeContent.trim()) {
     return false;
   }
@@ -715781,8 +715998,8 @@ async function renameThread(threadId, widgetId, title) {
   if (!tid || !wid) {
     return false;
   }
-  const cleanTitle = typeof title === "string" ? title.replace(/[\x00-\x1f\x7f]+/g, "").trim() : "";
-  const normalized = cleanTitle.length > 0 ? cleanTitle.slice(0, 200) : null;
+  const cleanTitle = typeof title === "string" ? toWellFormedUtf16(title).replace(/[\x00-\x1f\x7f]+/g, "").trim() : "";
+  const normalized = cleanTitle.length > 0 ? sliceWellFormedUtf16(cleanTitle, 200) : null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const { error } = await supabaseUntyped.from("chat_thread").update({ title: normalized }).eq("id", tid).eq("widget_id", wid).eq("is_deleted", false);
@@ -715814,12 +716031,12 @@ async function updateThreadPrompt(threadId, widgetId, patch) {
   }
   const update = {};
   if (patch.system_prompt !== void 0) {
-    const v = (patch.system_prompt ?? "").replace(/\x00+/g, "").trim();
-    update.system_prompt = v.length > 0 ? v.slice(0, 2e4) : null;
+    const v = toWellFormedUtf16(patch.system_prompt ?? "").replace(/\x00+/g, "").trim();
+    update.system_prompt = v.length > 0 ? sliceWellFormedUtf16(v, 2e4) : null;
   }
   if (patch.context_text !== void 0) {
-    const v = (patch.context_text ?? "").replace(/\x00+/g, "").trim();
-    update.context_text = v.length > 0 ? v.slice(0, 2e4) : null;
+    const v = toWellFormedUtf16(patch.context_text ?? "").replace(/\x00+/g, "").trim();
+    update.context_text = v.length > 0 ? sliceWellFormedUtf16(v, 2e4) : null;
   }
   if (Object.keys(update).length === 0) return true;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -715850,90 +716067,6 @@ async function updateThreadPrompt(threadId, widgetId, patch) {
 }
 function toWidgetMessage(row) {
   return { role: row.role, content: row.content };
-}
-
-// lib/url-guard.ts
-var import_net = __toESM(require("net"));
-function isPrivateOrReservedIpv4Octets(a, b, c = 0) {
-  return a === 0 || a === 10 || a === 127 || a === 100 && b >= 64 && b <= 127 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 0 && (c === 0 || c === 2) || a === 192 && b === 168 || a === 198 && (b === 18 || b === 19 || b === 51 && c === 100) || a === 203 && b === 0 && c === 113 || a >= 224;
-}
-function isBlockedPrivateOrInternalHost(rawHost, options) {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "").replace(/\.+$/, "");
-  if (!host) return true;
-  if (!host.includes(".") && !host.includes(":")) return true;
-  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "instance-data" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me") || host === "localho.st" || host.endsWith(".localho.st") || host === "lacolhost.com" || host.endsWith(".lacolhost.com") || host === "rbndr.us" || host.endsWith(".rbndr.us") || host === "1u.ms" || host.endsWith(".1u.ms")) {
-    return true;
-  }
-  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return true;
-  if (/^[0-9.]+$/.test(host)) {
-    if (!import_net.default.isIPv4(host)) return true;
-    const parts = host.split(".").map((x) => Number(x));
-    return isPrivateOrReservedIpv4Octets(parts[0], parts[1], parts[2]);
-  }
-  if (host.includes(":") || import_net.default.isIPv6(host)) {
-    if (options?.blockAllIpv6) return true;
-    if (host === "::" || host === "::1" || /^::0*[0-9a-f]{1,4}$/.test(host) || /^(?:0+:){7}[0-9a-f]{1,4}$/.test(host) || /^fe[89ab][0-9a-f]:/.test(host) || /^fe[cdef][0-9a-f]:/.test(host) || /^ff[0-9a-f]{2}:/.test(host) || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("64:ff9b:") || host.startsWith("100::") || host.startsWith("2001::") || /^2001:0+:/i.test(host) || /^2001:0*2:/i.test(host) || /^2001:0*2[0-9a-f]:/i.test(host) || /^2001:0*db8(?::|$)/i.test(host)) {
-      return true;
-    }
-    const sixToFour = host.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/);
-    if (sixToFour) {
-      const hi = parseInt(sixToFour[1], 16);
-      const lo = parseInt(sixToFour[2], 16);
-      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
-    }
-    const mappedDotted = host.match(
-      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
-    );
-    if (mappedDotted) {
-      return isPrivateOrReservedIpv4Octets(
-        Number(mappedDotted[1]),
-        Number(mappedDotted[2]),
-        Number(mappedDotted[3])
-      );
-    }
-    const mappedHex = host.match(
-      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
-    );
-    if (mappedHex) {
-      const hi = parseInt(mappedHex[1], 16);
-      const lo = parseInt(mappedHex[2], 16);
-      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
-    }
-  }
-  return false;
-}
-function isValidWidgetIconUrl(raw) {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048) return false;
-  if (/[\s<>"'`\\\x00-\x1f\x7f]/.test(trimmed)) return false;
-  if (trimmed.startsWith("//")) return false;
-  if (trimmed.startsWith("/")) {
-    try {
-      const resolved = new URL(trimmed, "https://relative.tokki.local");
-      return resolved.origin === "https://relative.tokki.local";
-    } catch {
-      return false;
-    }
-  }
-  try {
-    const parsed = new URL(trimmed);
-    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname) && !parsed.username && !parsed.password && !isBlockedPrivateOrInternalHost(parsed.hostname);
-  } catch {
-    return false;
-  }
-}
-function isValidWidgetBubbleSize(raw) {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 32) return false;
-  const match = trimmed.match(/^(\d+(?:\.\d+)?)(px|rem|em)?$/i);
-  if (!match) return false;
-  const num = Number(match[1]);
-  if (!Number.isFinite(num)) return false;
-  const unit = (match[2] ?? "px").toLowerCase();
-  if (unit === "rem" || unit === "em") {
-    return num >= 1.5 && num <= 10;
-  }
-  return num >= 24 && num <= 160;
 }
 
 // lib/widget-store.ts
@@ -716154,7 +716287,7 @@ async function upsertWidget(input) {
         error: input.name.includes("\0") ? "invalid name (null bytes prohibited)" : `name exceeds maximum length of ${MAX_WIDGET_NAME_CHARS} characters`
       };
     }
-    patch.name = input.name;
+    patch.name = toWellFormedUtf16(input.name);
   }
   if (input.theme !== void 0 && input.theme !== null) {
     if (input.theme.length > MAX_WIDGET_THEME_CHARS || /[\x00-\x1f\x7f]/.test(input.theme)) {
@@ -716163,7 +716296,7 @@ async function upsertWidget(input) {
         error: `invalid theme (must be <= ${MAX_WIDGET_THEME_CHARS} characters without control chars)`
       };
     }
-    patch.theme = input.theme;
+    patch.theme = toWellFormedUtf16(input.theme);
   }
   if (input.description !== void 0 && input.description !== null) {
     if (input.description.length > MAX_WIDGET_DESC_CHARS || input.description.includes("\0")) {
@@ -716172,7 +716305,7 @@ async function upsertWidget(input) {
         error: input.description.includes("\0") ? "invalid description (null bytes prohibited)" : `description exceeds maximum length of ${MAX_WIDGET_DESC_CHARS} characters`
       };
     }
-    patch.description = input.description;
+    patch.description = toWellFormedUtf16(input.description);
   }
   if (input.welcome_message !== void 0 && input.welcome_message !== null) {
     if (input.welcome_message.length > MAX_WIDGET_WELCOME_CHARS || input.welcome_message.includes("\0")) {
@@ -716181,7 +716314,7 @@ async function upsertWidget(input) {
         error: input.welcome_message.includes("\0") ? "invalid welcome_message (null bytes prohibited)" : `welcome_message exceeds maximum length of ${MAX_WIDGET_WELCOME_CHARS} characters`
       };
     }
-    patch.welcome_message = input.welcome_message;
+    patch.welcome_message = toWellFormedUtf16(input.welcome_message);
   }
   if (input.system_prompt !== void 0) {
     if (typeof input.system_prompt === "string" && (input.system_prompt.length > MAX_WIDGET_SYSTEM_PROMPT_CHARS || input.system_prompt.includes("\0"))) {
@@ -716190,7 +716323,7 @@ async function upsertWidget(input) {
         error: input.system_prompt.includes("\0") ? "invalid system_prompt (null bytes prohibited)" : `system_prompt exceeds maximum length of ${MAX_WIDGET_SYSTEM_PROMPT_CHARS} characters`
       };
     }
-    patch.system_prompt = input.system_prompt;
+    patch.system_prompt = typeof input.system_prompt === "string" ? toWellFormedUtf16(input.system_prompt) : input.system_prompt;
   }
   if (input.suggested_questions !== void 0 && input.suggested_questions !== null) {
     if (input.suggested_questions.length > MAX_SUGGESTED_QUESTIONS) {
@@ -716207,7 +716340,9 @@ async function upsertWidget(input) {
         error: `suggested_questions item exceeds maximum length of ${MAX_SUGGESTED_QUESTION_CHARS} characters or contains null bytes`
       };
     }
-    patch.suggested_questions = input.suggested_questions;
+    patch.suggested_questions = input.suggested_questions.map(
+      (q) => toWellFormedUtf16(q)
+    );
   }
   if (input.icon_url !== void 0) {
     const v = input.icon_url?.trim();
@@ -716348,12 +716483,15 @@ function timingSafeMatch(a, b) {
   return import_crypto9.default.timingSafeEqual(hashA, hashB);
 }
 function redactUpstreamLlmError(raw, maxChars = 300) {
-  const str = typeof raw === "string" ? raw : String(raw ?? "");
-  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(
+  const str = toWellFormedUtf16(typeof raw === "string" ? raw : String(raw ?? ""));
+  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(
+    /(\bx-api-key\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
+    "$1[REDACTED]"
+  ).replace(/(\bhttps?:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2").replace(
     /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
     "$1[REDACTED]"
   ).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ").trim();
-  return redacted.length > maxChars ? `${redacted.slice(0, maxChars)}...` : redacted;
+  return redacted.length > maxChars ? `${sliceWellFormedUtf16(redacted, maxChars)}...` : redacted;
 }
 function requireAdmin(headers, set) {
   const expected = process.env.ADMIN_TOKEN?.trim();
@@ -716899,14 +717037,14 @@ var v2WidgetEndpoints = async (app) => {
           "Keep every answer to 1\u20132 short sentences. Never use bullet lists, headings, or long explanations unless the user explicitly asks for detail.",
           "If you don't know, say so in one sentence \u2014 do not guess."
         ].join(" ");
-        const systemContent = rawSystemContent.slice(0, 2e4);
+        const systemContent = sliceWellFormedUtf16(rawSystemContent, 2e4);
         const refText = threadRow?.context_text?.trim();
         const messages = [
           { role: "system", content: systemContent },
           ...refText ? [
             {
               role: "system",
-              content: "\uB2E4\uC74C\uC740 \uC774 \uC138\uC158 \uC804\uC6A9 \uCC38\uACE0 \uC790\uB8CC\uC785\uB2C8\uB2E4. \uC0AC\uC6A9\uC790 \uC9C8\uBB38\uC5D0 \uB2F5\uD560 \uB54C \uC774 \uC790\uB8CC\uB97C \uCD5C\uC6B0\uC120 \uADFC\uAC70\uB85C \uD65C\uC6A9\uD558\uACE0, \uC790\uB8CC\uC5D0 \uC5C6\uB294 \uB0B4\uC6A9\uC740 \uCD94\uCE21\uD558\uC9C0 \uB9D0\uACE0 \uBAA8\uB978\uB2E4\uACE0 \uB2F5\uD558\uC138\uC694.\n\n\u2500\u2500\u2500 \uCC38\uACE0 \uC790\uB8CC \u2500\u2500\u2500\n" + refText.slice(0, 2e4) + "\n\u2500\u2500\u2500 \uCC38\uACE0 \uC790\uB8CC \uB05D \u2500\u2500\u2500"
+              content: "\uB2E4\uC74C\uC740 \uC774 \uC138\uC158 \uC804\uC6A9 \uCC38\uACE0 \uC790\uB8CC\uC785\uB2C8\uB2E4. \uC0AC\uC6A9\uC790 \uC9C8\uBB38\uC5D0 \uB2F5\uD560 \uB54C \uC774 \uC790\uB8CC\uB97C \uCD5C\uC6B0\uC120 \uADFC\uAC70\uB85C \uD65C\uC6A9\uD558\uACE0, \uC790\uB8CC\uC5D0 \uC5C6\uB294 \uB0B4\uC6A9\uC740 \uCD94\uCE21\uD558\uC9C0 \uB9D0\uACE0 \uBAA8\uB978\uB2E4\uACE0 \uB2F5\uD558\uC138\uC694.\n\n\u2500\u2500\u2500 \uCC38\uACE0 \uC790\uB8CC \u2500\u2500\u2500\n" + sliceWellFormedUtf16(refText, 2e4) + "\n\u2500\u2500\u2500 \uCC38\uACE0 \uC790\uB8CC \uB05D \u2500\u2500\u2500"
             }
           ] : [],
           ...boundedHistory.map((m) => ({
@@ -717080,7 +717218,7 @@ var v2WidgetEndpoints = async (app) => {
                   if (abortController.signal.aborted) break;
                   if (assistantBuffer.length < MAX_ASSISTANT_RESPONSE_CHARS) {
                     const remain = MAX_ASSISTANT_RESPONSE_CHARS - assistantBuffer.length;
-                    assistantBuffer += token.length <= remain ? token : token.slice(0, remain);
+                    assistantBuffer += token.length <= remain ? token : sliceWellFormedUtf16(token, remain);
                   }
                   sendChunk(controller, token);
                 }
@@ -717763,7 +717901,7 @@ function pickReply(message) {
     return "\uD14D\uC2A4\uD2B8\uB85C \uC790\uC720\uB86D\uAC8C \uC9C8\uBB38\uD558\uC2DC\uBA74 \uB2F5\uBCC0\uD574 \uB4DC\uB824\uC694. (\uC9C0\uAE08\uC740 LLM\uC774 \uC5F0\uACB0\uB418\uC9C0 \uC54A\uC740 \uB370\uBAA8 \uC751\uB2F5\uC774\uC5D0\uC694.)";
   if (/추천/.test(message))
     return "\uC5B4\uB5A4 \uBD84\uC57C\uC758 \uCD94\uCC9C\uC744 \uC6D0\uD558\uC2DC\uB098\uC694? \uC880 \uB354 \uAD6C\uCCB4\uC801\uC73C\uB85C \uC54C\uB824\uC8FC\uC2DC\uBA74 \uB354 \uC798 \uB3C4\uC640\uB4DC\uB9B4 \uC218 \uC788\uC5B4\uC694.";
-  return `"${message.slice(0, 40)}" \uC5D0 \uB300\uD574 \uB2F5\uBCC0\uB4DC\uB9B4\uAC8C\uC694. (LLM_API_KEY \uBBF8\uC124\uC815 \u2014 .env\uC5D0 \uD0A4\uB97C \uCD94\uAC00\uD558\uBA74 \uC9C4\uC9DC LLM \uC751\uB2F5\uC73C\uB85C \uC804\uD658\uB429\uB2C8\uB2E4.)`;
+  return `"${sliceWellFormedUtf16(message, 40)}" \uC5D0 \uB300\uD574 \uB2F5\uBCC0\uB4DC\uB9B4\uAC8C\uC694. (LLM_API_KEY \uBBF8\uC124\uC815 \u2014 .env\uC5D0 \uD0A4\uB97C \uCD94\uAC00\uD558\uBA74 \uC9C4\uC9DC LLM \uC751\uB2F5\uC73C\uB85C \uC804\uD658\uB429\uB2C8\uB2E4.)`;
 }
 function chunkText(text) {
   const out = [];
@@ -718004,7 +718142,7 @@ var v2MailEndpoints = async (app) => {
           return { success: false, error: "unauthorized" };
         }
         const to = (body?.to ?? "").trim();
-        const subject = (body?.subject ?? "").trim();
+        const subject = toWellFormedUtf16(body?.subject ?? "").trim();
         if (!to) {
           set.status = 400;
           return { success: false, error: "to required" };
@@ -718042,8 +718180,8 @@ var v2MailEndpoints = async (app) => {
             error: "mail body exceeds maximum length of 500000 characters"
           };
         }
-        const cleanText = typeof body?.text === "string" ? body.text.replace(/\x00+/g, "") : void 0;
-        const cleanHtml = typeof body?.html === "string" ? body.html.replace(/\x00+/g, "") : void 0;
+        const cleanText = typeof body?.text === "string" ? toWellFormedUtf16(body.text).replace(/\x00+/g, "") : void 0;
+        const cleanHtml = typeof body?.html === "string" ? toWellFormedUtf16(body.html).replace(/\x00+/g, "") : void 0;
         if (!cleanText?.trim() && !cleanHtml?.trim()) {
           set.status = 400;
           return { success: false, error: "text or html required" };
@@ -718515,7 +718653,7 @@ var v2SmsEndpoints = async (app) => {
         }
         const rawTo = (body?.to ?? "").trim();
         const to = rawTo.replace(/[\s-]/g, "");
-        const text = String(body?.text ?? "").replace(/\x00+/g, "").trim();
+        const text = toWellFormedUtf16(String(body?.text ?? "")).replace(/\x00+/g, "").trim();
         if (!rawTo || !to) {
           set.status = 400;
           return { success: false, error: "to required" };
@@ -718603,10 +718741,7 @@ var v2SmsEndpoints = async (app) => {
 
 // src/endpoints/v2/llm-endpoints.ts
 var import_net2 = __toESM(require("net"));
-function toWellFormedString(raw) {
-  const fn = raw.toWellFormed;
-  return typeof fn === "function" ? fn.call(raw) : raw;
-}
+var toWellFormedString = toWellFormedUtf16;
 var MAX_SYSTEM_CHARS = 2e4;
 var MAX_PROMPT_CHARS = 3e4;
 var MAX_GENERATED_TEXT_CHARS = 2e5;
@@ -719147,9 +719282,11 @@ var v2LlmEndpoints = async (app) => {
             if (typeof chunk === "string" && chunk.length > 0) {
               const remain = MAX_GENERATED_TEXT_CHARS - totalChars;
               if (remain <= 0) break;
-              const slice = chunk.length <= remain ? chunk : chunk.slice(0, remain);
-              chunks.push(slice);
-              totalChars += slice.length;
+              const slice = chunk.length <= remain ? chunk : sliceWellFormedUtf16(chunk, remain);
+              if (slice.length > 0) {
+                chunks.push(slice);
+                totalChars += slice.length;
+              }
               if (totalChars >= MAX_GENERATED_TEXT_CHARS) break;
             }
           }
@@ -719164,7 +719301,7 @@ var v2LlmEndpoints = async (app) => {
               error: `LLM generation timed out after ${llmTimeoutMs}ms`
             };
           }
-          const text = chunks.join("").trim();
+          const text = toWellFormedString(chunks.join("")).trim();
           if (!text) {
             set.status = 502;
             return { success: false, error: "LLM returned empty text" };
@@ -720107,8 +720244,12 @@ var createApp = async (serverless = false) => {
         });
         return parsed;
       }
-      const mpText = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
       const normMpPath = normalizePathname(pathname);
+      if (normMpPath.startsWith("/v2/admin/") && !isAuthorizedAdminRequest(normMpPath, request)) {
+        await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
+        return {};
+      }
+      const mpText = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
       if (mpText.length > 0 && (normMpPath === "/v2/ask" || normMpPath === "/v2/widget/create-thread" || normMpPath === "/v2/widget/view")) {
         return mpText;
       }
@@ -720219,6 +720360,18 @@ var createApp = async (serverless = false) => {
       return parsed;
     }
     if (mediaType === "text/plain") {
+      let reqPlainPath = "/";
+      try {
+        reqPlainPath = normalizePathname(
+          new URL(request.url, "http://localhost").pathname
+        );
+      } catch {
+        reqPlainPath = "/";
+      }
+      if (reqPlainPath.startsWith("/v2/admin/") && !isAuthorizedAdminRequest(reqPlainPath, request)) {
+        await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
+        return {};
+      }
       const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
       if (!text) return void 0;
       return text;
@@ -720285,6 +720438,18 @@ var createApp = async (serverless = false) => {
       return safeObj;
     }
     if (request.body) {
+      let reqOtherPath = "/";
+      try {
+        reqOtherPath = normalizePathname(
+          new URL(request.url, "http://localhost").pathname
+        );
+      } catch {
+        reqOtherPath = "/";
+      }
+      if (reqOtherPath.startsWith("/v2/admin/") && !isAuthorizedAdminRequest(reqOtherPath, request)) {
+        await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
+        return {};
+      }
       const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
       if (!text) return void 0;
       return text;

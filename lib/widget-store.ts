@@ -10,7 +10,11 @@
  */
 
 import { supabaseUntyped } from "./supabase/client";
-import { isValidWidgetIconUrl, isValidWidgetBubbleSize } from "./url-guard";
+import {
+  isValidWidgetIconUrl,
+  isValidWidgetBubbleSize,
+  toWellFormedUtf16,
+} from "./url-guard";
 import { is429OrQuotaError } from "./queue/fallback-queue";
 
 export { isValidWidgetIconUrl, isValidWidgetBubbleSize };
@@ -335,7 +339,7 @@ export async function upsertWidget(
           : `name exceeds maximum length of ${MAX_WIDGET_NAME_CHARS} characters`,
       };
     }
-    patch.name = input.name;
+    patch.name = toWellFormedUtf16(input.name);
   }
   if (input.theme !== undefined && input.theme !== null) {
     if (
@@ -347,7 +351,7 @@ export async function upsertWidget(
         error: `invalid theme (must be <= ${MAX_WIDGET_THEME_CHARS} characters without control chars)`,
       };
     }
-    patch.theme = input.theme;
+    patch.theme = toWellFormedUtf16(input.theme);
   }
   if (input.description !== undefined && input.description !== null) {
     if (
@@ -361,7 +365,7 @@ export async function upsertWidget(
           : `description exceeds maximum length of ${MAX_WIDGET_DESC_CHARS} characters`,
       };
     }
-    patch.description = input.description;
+    patch.description = toWellFormedUtf16(input.description);
   }
   if (input.welcome_message !== undefined && input.welcome_message !== null) {
     if (
@@ -375,7 +379,7 @@ export async function upsertWidget(
           : `welcome_message exceeds maximum length of ${MAX_WIDGET_WELCOME_CHARS} characters`,
       };
     }
-    patch.welcome_message = input.welcome_message;
+    patch.welcome_message = toWellFormedUtf16(input.welcome_message);
   }
   if (input.system_prompt !== undefined) {
     if (
@@ -390,7 +394,10 @@ export async function upsertWidget(
           : `system_prompt exceeds maximum length of ${MAX_WIDGET_SYSTEM_PROMPT_CHARS} characters`,
       };
     }
-    patch.system_prompt = input.system_prompt;
+    patch.system_prompt =
+      typeof input.system_prompt === "string"
+        ? toWellFormedUtf16(input.system_prompt)
+        : input.system_prompt;
   }
   if (input.suggested_questions !== undefined && input.suggested_questions !== null) {
     if (input.suggested_questions.length > MAX_SUGGESTED_QUESTIONS) {
@@ -412,7 +419,9 @@ export async function upsertWidget(
         error: `suggested_questions item exceeds maximum length of ${MAX_SUGGESTED_QUESTION_CHARS} characters or contains null bytes`,
       };
     }
-    patch.suggested_questions = input.suggested_questions;
+    patch.suggested_questions = input.suggested_questions.map((q) =>
+      toWellFormedUtf16(q),
+    );
   }
   if (input.icon_url !== undefined) {
     // empty string is treated as "clear" so the playground form can

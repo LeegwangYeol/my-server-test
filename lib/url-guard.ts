@@ -83,8 +83,12 @@ export function isBlockedPrivateOrInternalHost(
     return true;
   }
 
-  // Block shorthand/hex/octal numeric hostnames
-  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return true;
+  // Block shorthand/hex/octal numeric hostnames (single or dotted)
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(host)) {
+    if (!net.isIPv4(host)) return true;
+    const parts = host.split(".").map((x) => Number(x));
+    return isPrivateOrReservedIpv4Octets(parts[0], parts[1], parts[2]);
+  }
 
   if (/^[0-9.]+$/.test(host)) {
     if (!net.isIPv4(host)) return true;
@@ -104,13 +108,14 @@ export function isBlockedPrivateOrInternalHost(
       /^ff[0-9a-f]{2}:/.test(host) ||
       host.startsWith("fc") ||
       host.startsWith("fd") ||
-      host.startsWith("64:ff9b:") ||
+      /^0*64:ff9b:/i.test(host) ||
       host.startsWith("100::") ||
       host.startsWith("2001::") ||
       /^2001:0+:/i.test(host) ||
       /^2001:0*2:/i.test(host) ||
       /^2001:0*2[0-9a-f]:/i.test(host) ||
-      /^2001:0*db8(?::|$)/i.test(host)
+      /^2001:0*db8(?::|$)/i.test(host) ||
+      /^3fff:(?::|0*[0-9a-f]{1,3}(?::|$))/i.test(host)
     ) {
       return true;
     }
@@ -121,7 +126,7 @@ export function isBlockedPrivateOrInternalHost(
       return isPrivateOrReservedIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff);
     }
     const mappedDotted = host.match(
-      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/,
+      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?|(?:0+:){5,6})(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/,
     );
     if (mappedDotted) {
       return isPrivateOrReservedIpv4Octets(
@@ -131,7 +136,7 @@ export function isBlockedPrivateOrInternalHost(
       );
     }
     const mappedHex = host.match(
-      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
+      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?|(?:0+:){5,6})([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
     );
     if (mappedHex) {
       const hi = parseInt(mappedHex[1], 16);
@@ -198,4 +203,50 @@ export function isValidWidgetBubbleSize(raw: string): boolean {
     return num >= 1.5 && num <= 10;
   }
   return num >= 24 && num <= 160;
+}
+
+/**
+ * Normalizes lone UTF-16 surrogates (U+D800..U+DFFF) to U+FFFD so JSON payloads
+ * sent to PostgreSQL PostgREST (`22P05`), Upstash Redis, or upstream LLMs never fail.
+ */
+export function toWellFormedUtf16(raw: string): string {
+  const fn = (raw as unknown as { toWellFormed?: () => string }).toWellFormed;
+  if (typeof fn === "function") {
+    return fn.call(raw);
+  }
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += raw.slice(i, i + 2);
+        i++;
+      } else {
+        out += "\uFFFD";
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += "\uFFFD";
+    } else {
+      out += raw[i];
+    }
+  }
+  return out;
+}
+
+/**
+ * Truncates a string to at most `maxUnits` UTF-16 code units without splitting
+ * an astral surrogate pair (e.g. emojis) across the cut boundary.
+ */
+export function sliceWellFormedUtf16(raw: string, maxUnits: number): string {
+  const safeMax = Number.isFinite(maxUnits) ? Math.max(0, Math.floor(maxUnits)) : 0;
+  if (safeMax === 0 || !raw) return "";
+  const clean = toWellFormedUtf16(raw);
+  if (clean.length <= safeMax) return clean;
+  const sliced = clean.slice(0, safeMax);
+  const last = sliced.charCodeAt(sliced.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    return sliced.slice(0, -1);
+  }
+  return sliced;
 }

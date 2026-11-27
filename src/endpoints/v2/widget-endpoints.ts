@@ -24,6 +24,8 @@ import {
 import {
   isValidWidgetBubbleSize,
   isValidWidgetIconUrl,
+  sliceWellFormedUtf16,
+  toWellFormedUtf16,
 } from "../../../lib/url-guard";
 import { dbFallbackQueue, is429OrQuotaError } from "../../../lib/queue/fallback-queue";
 
@@ -91,18 +93,27 @@ export function timingSafeMatch(a?: string, b?: string): boolean {
  * before surfacing diagnostics to clients or SSE streams.
  */
 export function redactUpstreamLlmError(raw: unknown, maxChars = 300): string {
-  const str = typeof raw === "string" ? raw : String(raw ?? "");
+  const str = toWellFormedUtf16(typeof raw === "string" ? raw : String(raw ?? ""));
   const redacted = str
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]")
     .replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
+    .replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+    .replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]")
+    .replace(
+      /(\bx-api-key\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/(\bhttps?:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2")
     .replace(
       /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
       "$1[REDACTED]",
     )
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ")
     .trim();
-  return redacted.length > maxChars ? `${redacted.slice(0, maxChars)}...` : redacted;
+  return redacted.length > maxChars
+    ? `${sliceWellFormedUtf16(redacted, maxChars)}...`
+    : redacted;
 }
 
 /** Headers bag as Elysia hands it to a POST handler. */
@@ -799,7 +810,7 @@ export const v2WidgetEndpoints = async (app: any) => {
             "Keep every answer to 1–2 short sentences. Never use bullet lists, headings, or long explanations unless the user explicitly asks for detail.",
             "If you don't know, say so in one sentence — do not guess.",
           ].join(" ");
-        const systemContent = rawSystemContent.slice(0, 20000);
+        const systemContent = sliceWellFormedUtf16(rawSystemContent, 20000);
 
         const refText = threadRow?.context_text?.trim();
 
@@ -814,7 +825,7 @@ export const v2WidgetEndpoints = async (app: any) => {
                     "사용자 질문에 답할 때 이 자료를 최우선 근거로 활용하고, " +
                     "자료에 없는 내용은 추측하지 말고 모른다고 답하세요.\n\n" +
                     "─── 참고 자료 ───\n" +
-                    refText.slice(0, 20000) +
+                    sliceWellFormedUtf16(refText, 20000) +
                     "\n─── 참고 자료 끝 ───",
                 },
               ]
@@ -1058,7 +1069,9 @@ export const v2WidgetEndpoints = async (app: any) => {
                     const remain =
                       MAX_ASSISTANT_RESPONSE_CHARS - assistantBuffer.length;
                     assistantBuffer +=
-                      token.length <= remain ? token : token.slice(0, remain);
+                      token.length <= remain
+                        ? token
+                        : sliceWellFormedUtf16(token, remain);
                   }
                   sendChunk(controller, token);
                 }
@@ -1981,7 +1994,7 @@ function pickReply(message: string): string {
     return "텍스트로 자유롭게 질문하시면 답변해 드려요. (지금은 LLM이 연결되지 않은 데모 응답이에요.)";
   if (/추천/.test(message))
     return "어떤 분야의 추천을 원하시나요? 좀 더 구체적으로 알려주시면 더 잘 도와드릴 수 있어요.";
-  return `"${message.slice(0, 40)}" 에 대해 답변드릴게요. (LLM_API_KEY 미설정 — .env에 키를 추가하면 진짜 LLM 응답으로 전환됩니다.)`;
+  return `"${sliceWellFormedUtf16(message, 40)}" 에 대해 답변드릴게요. (LLM_API_KEY 미설정 — .env에 키를 추가하면 진짜 LLM 응답으로 전환됩니다.)`;
 }
 
 function chunkText(text: string): string[] {

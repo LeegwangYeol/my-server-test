@@ -1,5 +1,6 @@
 import { t } from "elysia";
 import { isNaverMailConfigured, sendNaverMail } from "../../../lib/mail/naver";
+import { toWellFormedUtf16 } from "../../../lib/url-guard";
 
 /**
  * v2 mail endpoints — server-side transactional mail via Naver SMTP.
@@ -54,7 +55,7 @@ export const v2MailEndpoints = async (app: any) => {
         }
 
         const to = (body?.to ?? "").trim();
-        const subject = (body?.subject ?? "").trim();
+        const subject = toWellFormedUtf16(body?.subject ?? "").trim();
         if (!to) {
           set.status = 400;
           return { success: false, error: "to required" };
@@ -100,11 +101,11 @@ export const v2MailEndpoints = async (app: any) => {
         }
         const cleanText =
           typeof body?.text === "string"
-            ? body.text.replace(/\x00+/g, "")
+            ? toWellFormedUtf16(body.text).replace(/\x00+/g, "")
             : undefined;
         const cleanHtml =
           typeof body?.html === "string"
-            ? body.html.replace(/\x00+/g, "")
+            ? toWellFormedUtf16(body.html).replace(/\x00+/g, "")
             : undefined;
         if (!cleanText?.trim() && !cleanHtml?.trim()) {
           set.status = 400;

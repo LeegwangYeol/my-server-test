@@ -5535,4 +5535,332 @@ describe("Adversarial Reviewer Verification Suite", () => {
       else process.env.ADMIN_TOKEN = prevAdmin;
     }
   });
+
+  it("VULN-85: UpstashRedisKeyStore reconciles fail-open ZREM lease releases & WARMUP->ACTIVE canary graduations on recovery without 45s ghost locks, and safeRelease never throws from finally", async () => {
+    const { UpstashRedisKeyStore } = await import(
+      "../lib/llm/key-manager/stores/upstash-redis"
+    );
+    const { RotatingLLMProvider } = await import("../lib/llm/rotating-provider");
+    const origFetch = globalThis.fetch;
+
+    try {
+      let redisUp = true;
+      const redisLeases = new Set<string>();
+      let redisState = "WARMUP";
+      let redisCanaryToken = "k-grad:1:canary-tok";
+      const luaCalls: any[][] = [];
+      const pipelineCmds: any[][] = [];
+
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const u = String(typeof input === "string" ? input : input.url);
+        if (u.includes("mock-upstash-85.local")) {
+          if (!redisUp) {
+            return new Response("Transient Upstash Timeout", { status: 503 });
+          }
+          if (u.endsWith("/pipeline")) {
+            const cmds = JSON.parse(String(init?.body ?? "[]")) as any[][];
+            for (const c of cmds) {
+              pipelineCmds.push(c);
+              if (c[0] === "ZREM" && c[1] === "openrouter:key:k-grad:leases") {
+                for (const tok of c.slice(2)) redisLeases.delete(String(tok));
+              }
+              if (c[0] === "ZCARD" && c[1] === "openrouter:key:k-grad:leases") {
+                // Handled in response mapping below
+              }
+            }
+            return new Response(
+              JSON.stringify(
+                cmds.map((c) =>
+                  c[0] === "ZCARD" ? { result: redisLeases.size } : { result: "OK" },
+                ),
+              ),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (u.endsWith("/eval")) {
+            const body = JSON.parse(String(init?.body ?? "[]"));
+            luaCalls.push(body);
+            const script = String(body[0] ?? "");
+            if (script.includes("RESERVE_KEY_LUA") || script.includes("ERR_NO_KEYS_CONFIGURED")) {
+              const issuedTok = `k-grad:${Date.now()}:${redisLeases.size + 1}`;
+              if (redisState === "WARMUP") {
+                redisCanaryToken = issuedTok;
+              }
+              redisLeases.add(issuedTok);
+              return new Response(JSON.stringify({ result: ["k-grad", issuedTok] }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (script.includes("GRADUATED_ACTIVE")) {
+              const tok = String(body[3] ?? "");
+              if (redisState === "WARMUP" && tok === redisCanaryToken) {
+                redisState = "ACTIVE";
+                redisCanaryToken = "";
+                return new Response(JSON.stringify({ result: "GRADUATED_ACTIVE" }), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                });
+              }
+              return new Response(JSON.stringify({ result: "OK" }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response(JSON.stringify({ result: "OK" }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+        }
+        return origFetch(input, init);
+      }) as any;
+
+      const store = new UpstashRedisKeyStore("https://mock-upstash-85.local", "tok-85", {
+        breakerDurationMs: 25,
+      });
+      await store.syncKeys([
+        { id: "k-grad", apiKey: "sk-grad", accountId: "acc-g", tier: 0, weight: 10, maxConcurrency: 2 },
+      ]);
+
+      // Seed L1 into RATE_LIMITED with 1ms cooldown so next mirrorReservation enters WARMUP canary state
+      redisUp = false;
+      await store.releaseKey("k-grad", "seed-rl", 429, 1000, "rl");
+      (store as any).pendingCooldownReconciliations.clear();
+      (store as any).pendingLeaseRemovals.clear();
+      const memRec = (store as any).memoryFallback.records.get("k-grad");
+      memRec.cooldownUntil = Date.now() - 10;
+      redisUp = true;
+
+      // 1. Redis issues canary reservation while healthy
+      const r1 = await store.reserveKey();
+      expect(r1?.keyId).toBe("k-grad");
+      expect(redisLeases.has(r1!.leaseToken)).toBe(true);
+
+      // 2. Transient Redis blip hits during acknowledgeHandshake AND releaseKey(200)
+      redisUp = false;
+      const gradOk = await store.acknowledgeHandshake("k-grad", r1!.leaseToken);
+      expect(gradOk).toBe(true);
+      await store.releaseKey("k-grad", r1!.leaseToken, 200, 0);
+
+      // 3. Redis recovers: getActiveLeaseCount flushes ZREM & ACKNOWLEDGE_HANDSHAKE_LUA so ghost lease is purged (ZCARD == 0) and Redis graduates to ACTIVE
+      redisUp = true;
+      const liveCount = await store.getActiveLeaseCount("k-grad");
+      expect(liveCount).toBe(0);
+      expect(redisLeases.has(r1!.leaseToken)).toBe(false);
+      expect(redisState).toBe("ACTIVE");
+      expect(
+        pipelineCmds.some(
+          (c) => c[0] === "ZREM" && c[1] === "openrouter:key:k-grad:leases" && c.includes(r1!.leaseToken),
+        ),
+      ).toBe(true);
+
+      // 4. RotatingLLMProvider.safeRelease swallows dual-signature store throws inside finally
+      const throwingStore: any = {
+        syncKeys: async () => {},
+        getAllStates: async () => [],
+        reserveKey: async () => ({ keyId: "k-throw", leaseToken: "lt-1" }),
+        acknowledgeHandshake: async () => true,
+        releaseKey: async () => {
+          throw new Error("Simulated dual releaseKey failure");
+        },
+        resetKeyToActive: async () => {},
+      };
+      const rot = new RotatingLLMProvider(
+        throwingStore,
+        new Map([["k-throw", { id: "k-throw", apiKey: "sk-t", tier: 0, weight: 10, maxConcurrency: 2 }]]),
+      );
+      const mockStreamResp = new Response("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n", {
+        status: 200,
+      });
+      const out: string[] = [];
+      for await (const ch of rot.streamFromHandshake({
+        response: mockStreamResp,
+        keyId: "k-throw",
+        leaseToken: "lt-1",
+      })) {
+        out.push(ch);
+      }
+      expect(out).toEqual(["ok"]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("VULN-86: Unauthenticated /v2/admin/* skips text/plain, multipart, and custom MIME body decoding (<1MB -> 401, >1MB -> 413), redactUpstreamLlmError scrubs Groq/Fireworks/x-api-key/URL secrets, and url-guard blocks RFC 9637 [3fff::1]", async () => {
+    const { isValidWidgetIconUrl } = await import("../lib/url-guard");
+    const { redactUpstreamLlmError } = await import("../src/endpoints/v2/widget-endpoints");
+
+    expect(isValidWidgetIconUrl("https://[3fff::1]/icon.png")).toBe(false);
+    expect(isValidWidgetIconUrl("https://[3fff:0fff::1]/icon.png")).toBe(false);
+    expect(isValidWidgetIconUrl("https://[64:ff9b:1::1]/icon.png")).toBe(false);
+
+    const scrubbed = redactUpstreamLlmError(
+      "Groq key gsk_1234567890abcdefghijklmnop, Fireworks fw_abcdef1234567890abcd, header x-api-key: secretHeaderToken999, url https://admin:myPass123@llm.example.com/v1",
+    );
+    expect(scrubbed).not.toContain("gsk_1234567890abcdefghijklmnop");
+    expect(scrubbed).not.toContain("fw_abcdef1234567890abcd");
+    expect(scrubbed).not.toContain("secretHeaderToken999");
+    expect(scrubbed).not.toContain("myPass123");
+    expect(scrubbed).toContain("[REDACTED]");
+
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    process.env.ADMIN_TOKEN = "test-admin-v86";
+    try {
+      const app = await createApp(true);
+      for (const ct of ["text/plain", "application/xml"]) {
+        const res401 = await app.handle(
+          new Request("http://localhost/v2/admin/widgets/upsert", {
+            method: "POST",
+            headers: { "content-type": ct },
+            body: "X".repeat(120_000),
+          }),
+        );
+        expect(res401.status).toBe(401);
+
+        const res413 = await app.handle(
+          new Request("http://localhost/v2/admin/widgets/upsert", {
+            method: "POST",
+            headers: { "content-type": ct },
+            body: "Y".repeat(1_100_000),
+          }),
+        );
+        expect(res413.status).toBe(413);
+      }
+    } finally {
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+    }
+  });
+
+  it("VULN-87: sliceWellFormedUtf16 & toWellFormedUtf16 prevent Postgres 22P05 lone-surrogate crashes and mid-emoji boundary splits across chat-store, widget-store, and /v2/ask, and url-guard blocks dotted hex IPv4 & uncompressed IPv4-compatible IPv6", async () => {
+    const {
+      isBlockedPrivateOrInternalHost,
+      sliceWellFormedUtf16,
+      toWellFormedUtf16,
+    } = await import("../lib/url-guard");
+    const realChatStore: any = await import("../lib/chat-store?real-v87" as any);
+    const realWidgetStore: any = await import("../lib/widget-store?real-v87" as any);
+
+    // 1. Dotted hex/octal IPv4 & uncompressed IPv4-compatible IPv6 & zero-padded NAT64 blocked
+    expect(isBlockedPrivateOrInternalHost("0x7f.0.0.1")).toBe(true);
+    expect(isBlockedPrivateOrInternalHost("0x7f.0x0.0x0.0x1")).toBe(true);
+    expect(isBlockedPrivateOrInternalHost("0177.0.0.1")).toBe(true);
+    expect(isBlockedPrivateOrInternalHost("0:0:0:0:0:0:127.0.0.1")).toBe(true);
+    expect(isBlockedPrivateOrInternalHost("0:0:0:0:0:0:7f00:1")).toBe(true);
+    expect(isBlockedPrivateOrInternalHost("0064:ff9b::7f00:1")).toBe(true);
+    expect(isBlockedPrivateOrInternalHost("8.8.8.8")).toBe(false);
+
+    // 2. Surrogate-safe truncation never splits surrogate pairs or emits lone surrogates
+    const boundary40 = "가".repeat(39) + "😀"; // length 41 (index 39=0xD83D, 40=0xDE00)
+    const cut40 = sliceWellFormedUtf16(boundary40, 40);
+    expect(cut40).toBe("가".repeat(39));
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(cut40)).toBe(false);
+    expect(toWellFormedUtf16("bad\uD800surrogate\uDC00end")).toBe("bad\uFFFDsurrogate\uFFFDend");
+
+    // 3. PostgREST JSON bodies emitted by appendMessage, renameThread, updateThreadPrompt, upsertWidget, and /v2/ask never contain escaped lone surrogates (\ud800..\udfff)
+    const prevSupaUrl = process.env.SUPABASE_URL;
+    const prevSupaKey = process.env.SUPABASE_SERVICE_KEY;
+    const prevLlmKey = process.env.LLM_API_KEY;
+    const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+    const origFetch = globalThis.fetch;
+    const rawBodies: string[] = [];
+
+    try {
+      process.env.SUPABASE_URL = "https://mock-supa-87.local";
+      process.env.SUPABASE_SERVICE_KEY = "mock-key-87";
+      delete process.env.LLM_API_KEY;
+      delete process.env.OPENROUTER_API_KEYS;
+
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const u = new URL(typeof input === "string" ? input : input.url);
+        if (u.hostname === "mock-supa-87.local") {
+          if (init?.body) {
+            rawBodies.push(String(init.body));
+          }
+          if (u.pathname.endsWith("/widget")) {
+            return new Response(
+              JSON.stringify({
+                id: "registered-valid-widget",
+                name: "Bot",
+                theme: "noir",
+                description: "",
+                welcome_message: "",
+                system_prompt: null,
+                suggested_questions: [],
+                icon_url: null,
+                chat_bubble_size: null,
+                is_deleted: false,
+                created_at: "",
+                updated_at: "",
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (u.pathname.endsWith("/chat_thread")) {
+            return new Response(
+              JSON.stringify({
+                id: "t87",
+                widget_id: "registered-valid-widget",
+                is_deleted: false,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response("[]", {
+            status: 201,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return origFetch(input, init);
+      }) as any;
+
+      await realChatStore.appendMessage("t87", "assistant", "답변\uD800내용");
+      await realChatStore.renameThread("t87", "registered-valid-widget", "제".repeat(199) + "😀");
+      await realChatStore.updateThreadPrompt("t87", "registered-valid-widget", {
+        system_prompt: "프".repeat(19999) + "😀",
+        context_text: "참\uDC00고",
+      });
+      await realWidgetStore.upsertWidget({
+        id: "registered-valid-widget",
+        name: "위젯\uD800이름",
+        suggested_questions: ["질문\uDC001"],
+      });
+
+      const app = await createApp(true);
+      const askRes = await app.handle(
+        new Request("http://localhost/v2/ask", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            widgetId: "registered-valid-widget",
+            message: boundary40,
+          }),
+        }),
+      );
+      expect(askRes.status).toBe(200);
+      const askSse = await askRes.text();
+      const decodedSse = decodeURIComponent(
+        askSse.replace(/^data: /gm, "").replace(/\n\n/g, ""),
+      );
+      expect(decodedSse).not.toContain("\uFFFD");
+
+      expect(rawBodies.length).toBeGreaterThanOrEqual(4);
+      for (const b of rawBodies) {
+        // Postgres json_in rejects escaped lone UTF-16 surrogates (\ud800..\udfff without valid pair)
+        expect(/\\ud[89ab][0-9a-f]{2}(?!\\ud[c-f][0-9a-f]{2})/i.test(b)).toBe(false);
+        expect(/(?<!\\ud[89ab][0-9a-f]{2})\\ud[c-f][0-9a-f]{2}/i.test(b)).toBe(false);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSupaUrl;
+      if (prevSupaKey === undefined) delete process.env.SUPABASE_SERVICE_KEY;
+      else process.env.SUPABASE_SERVICE_KEY = prevSupaKey;
+      if (prevLlmKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = prevLlmKey;
+      if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+      else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+    }
+  });
 });

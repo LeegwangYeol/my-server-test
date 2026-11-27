@@ -9,6 +9,7 @@
  */
 
 import { supabaseUntyped } from "./supabase/client";
+import { sliceWellFormedUtf16, toWellFormedUtf16 } from "./url-guard";
 
 export type ChatRole = "system" | "user" | "assistant";
 
@@ -319,7 +320,7 @@ export async function appendMessage(
   if (!tid || tid.length > MAX_STORE_ID_CHARS || /[\x00-\x1f\x7f]/.test(tid)) {
     return false;
   }
-  const safeContent = String(content ?? "").replace(/\x00+/g, "");
+  const safeContent = toWellFormedUtf16(String(content ?? "")).replace(/\x00+/g, "");
   if (!safeContent.trim()) {
     return false;
   }
@@ -679,9 +680,10 @@ export async function renameThread(
   }
   const cleanTitle =
     typeof title === "string"
-      ? title.replace(/[\x00-\x1f\x7f]+/g, "").trim()
+      ? toWellFormedUtf16(title).replace(/[\x00-\x1f\x7f]+/g, "").trim()
       : "";
-  const normalized = cleanTitle.length > 0 ? cleanTitle.slice(0, 200) : null;
+  const normalized =
+    cleanTitle.length > 0 ? sliceWellFormedUtf16(cleanTitle, 200) : null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const { error } = await supabaseUntyped
@@ -732,14 +734,18 @@ export async function updateThreadPrompt(
   }
   const update: Record<string, unknown> = {};
   if (patch.system_prompt !== undefined) {
-    const v = (patch.system_prompt ?? "").replace(/\x00+/g, "").trim();
+    const v = toWellFormedUtf16(patch.system_prompt ?? "")
+      .replace(/\x00+/g, "")
+      .trim();
     // Hard cap matching context_text so oversized prompts cannot blow up LLM context window.
-    update.system_prompt = v.length > 0 ? v.slice(0, 20000) : null;
+    update.system_prompt = v.length > 0 ? sliceWellFormedUtf16(v, 20000) : null;
   }
   if (patch.context_text !== undefined) {
-    const v = (patch.context_text ?? "").replace(/\x00+/g, "").trim();
+    const v = toWellFormedUtf16(patch.context_text ?? "")
+      .replace(/\x00+/g, "")
+      .trim();
     // Hard cap so a copy-pasted novel doesn't blow up the LLM context window.
-    update.context_text = v.length > 0 ? v.slice(0, 20000) : null;
+    update.context_text = v.length > 0 ? sliceWellFormedUtf16(v, 20000) : null;
   }
   if (Object.keys(update).length === 0) return true;
 
