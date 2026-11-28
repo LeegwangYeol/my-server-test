@@ -105,7 +105,13 @@ export function handleYoutubeError(
         .replace(/[\x00-\x1f\x7f]+/g, " ")
         .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
         .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[REDACTED]")
-        .replace(/([?&]access_token=)[^&\s"']+/gi, "$1[REDACTED]")
+        .replace(/\bGOCSPX-[A-Za-z0-9_-]+/g, "[REDACTED]")
+        .replace(/\b1\/\/[A-Za-z0-9._-]{10,}/g, "[REDACTED]")
+        .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]")
+        .replace(
+          /([?&](?:access_token|refresh_token|client_secret|api_key|key)=)[^&\s"']+/gi,
+          "$1[REDACTED]",
+        )
         .trim(),
       500,
     ) || fallbackMessage;

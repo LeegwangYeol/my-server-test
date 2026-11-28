@@ -167,11 +167,22 @@ if string.sub(hash, 1, 15) ~= "openrouter:key:" then
     hash = "openrouter:key:" .. hash
 end
 local lease_token = ARGV[1]
+local allow_failopen_grad = ARGV[2] == "1"
 
 local state = redis.call('HGET', hash, 'state') or 'ACTIVE'
 local canary_token = redis.call('HGET', hash, 'canary_token') or ''
 
-if state == 'WARMUP' and lease_token == canary_token then
+local can_graduate = (state == 'WARMUP' and (lease_token == canary_token or allow_failopen_grad))
+if not can_graduate and allow_failopen_grad and (state == 'RATE_LIMITED' or state == 'TRANSIENT_BACKOFF') then
+    local cooldown_until = tonumber(redis.call('HGET', hash, 'cooldown_until')) or 0
+    local rtime = redis.call('TIME')
+    local now = tonumber(rtime[1]) * 1000 + math.floor(tonumber(rtime[2]) / 1000)
+    if now >= cooldown_until then
+        can_graduate = true
+    end
+end
+
+if can_graduate then
     -- Canary test passed on handshake! Graduate immediately to ACTIVE
     redis.call('HSET', hash, 'state', 'ACTIVE')
     redis.call('HSET', hash, 'consecutive_429s', 0)

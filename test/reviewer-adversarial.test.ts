@@ -5863,4 +5863,481 @@ describe("Adversarial Reviewer Verification Suite", () => {
       else process.env.OPENROUTER_API_KEYS = prevOrKeys;
     }
   });
+
+  it("VULN-88: Fail-open RATE_LIMITED->WARMUP->ACTIVE canary graduation reconciles to Redis with getKeyMetrics flush, nested duplicate-key smuggling & >16KB text/plain widget floods return 413, and SRv6/ORCHID/.onion SSRF & Access-Token redaction hold", async () => {
+    const { UpstashRedisKeyStore } = await import(
+      "../lib/llm/key-manager/stores/upstash-redis"
+    );
+    const { ACKNOWLEDGE_HANDSHAKE_LUA } = await import(
+      "../lib/llm/key-manager/lua/scripts"
+    );
+    const { isBlockedPrivateOrInternalHost, isValidWidgetIconUrl } = await import(
+      "../lib/url-guard"
+    );
+    const { isBlockedRemoteImageHost } = await import(
+      "../src/endpoints/v2/llm-endpoints"
+    );
+    const { redactUpstreamLlmError } = await import(
+      "../src/endpoints/v2/widget-endpoints"
+    );
+
+    // 1. SSRF: RFC 9602 SRv6 [5f00::/16], RFC 4843 ORCHID [2001:10::/28], and .onion/.alt/.invalid/.arpa blocked
+    expect(ACKNOWLEDGE_HANDSHAKE_LUA).toContain("allow_failopen_grad");
+    for (const badHost of [
+      "5f00::1",
+      "2001:10::1",
+      "2001:1f::1",
+      "hidden.onion",
+      "service.alt",
+      "host.invalid",
+      "1.0.0.127.in-addr.arpa",
+      "1.0.0.0.ip6.arpa",
+    ]) {
+      expect(isBlockedPrivateOrInternalHost(badHost)).toBe(true);
+    }
+    expect(isValidWidgetIconUrl("https://[5f00::1]/icon.png")).toBe(false);
+    expect(isValidWidgetIconUrl("https://[2001:10::1]/icon.png")).toBe(false);
+    expect(isValidWidgetIconUrl("https://hidden.onion/icon.png")).toBe(false);
+    expect(isBlockedRemoteImageHost("hidden.onion")).toBe(true);
+    expect(isBlockedRemoteImageHost("1.0.0.127.in-addr.arpa")).toBe(true);
+
+    // 2. Access-Token header redaction in redactUpstreamLlmError (covers SMS/Mail 502 error paths)
+    const redactedPb = redactUpstreamLlmError(
+      "Pushbullet failed with Access-Token: o.secretPushbulletToken1234567890",
+    );
+    expect(redactedPb).not.toContain("o.secretPushbulletToken1234567890");
+    expect(redactedPb).toContain("[REDACTED]");
+
+    // 3. UpstashRedisKeyStore reconciles full fail-open RATE_LIMITED -> WARMUP -> ACTIVE canary graduation AND flushes pending ZREM before getKeyMetrics()
+    const origFetch = globalThis.fetch;
+    try {
+      let redisUp = true;
+      let redisState = "RATE_LIMITED";
+      let redisCooldownUntil = Date.now() - 50;
+      let redisConsecutive429s = 3;
+      const redisLeases = new Set<string>(["ghost-tok-before-outage"]);
+
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const u = String(typeof input === "string" ? input : input.url);
+        if (u.includes("mock-upstash-88.local")) {
+          if (!redisUp) {
+            return new Response("Upstash Unreachable", { status: 503 });
+          }
+          if (u.endsWith("/pipeline")) {
+            const cmds = JSON.parse(String(init?.body ?? "[]")) as any[][];
+            const out = cmds.map((c) => {
+              if (c[0] === "ZREM") {
+                for (const t of c.slice(2)) redisLeases.delete(String(t));
+                return { result: 1 };
+              }
+              if (c[0] === "ZADD") {
+                for (let idx = 3; idx < c.length; idx += 2) {
+                  redisLeases.add(String(c[idx]));
+                }
+                return { result: 1 };
+              }
+              if (c[0] === "ZCARD") {
+                return { result: redisLeases.size };
+              }
+              if (c[0] === "HMGET") {
+                return {
+                  result: [
+                    redisState,
+                    "5",
+                    "0",
+                    String(redisConsecutive429s),
+                    String(Date.now()),
+                    String(redisCooldownUntil),
+                  ],
+                };
+              }
+              return { result: "OK" };
+            });
+            return new Response(JSON.stringify(out), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (u.endsWith("/eval")) {
+            const body = JSON.parse(String(init?.body ?? "[]"));
+            const script = String(body[0] ?? "");
+            if (script.includes("allow_failopen_grad")) {
+              const allowFailOpen = String(body[4] ?? "") === "1";
+              if (
+                allowFailOpen &&
+                redisState === "RATE_LIMITED" &&
+                Date.now() >= redisCooldownUntil
+              ) {
+                redisState = "ACTIVE";
+                redisConsecutive429s = 0;
+                return new Response(
+                  JSON.stringify({ result: "GRADUATED_ACTIVE" }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+            }
+            return new Response(JSON.stringify({ result: "OK" }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+        }
+        return origFetch(input, init);
+      }) as any;
+
+      const store = new UpstashRedisKeyStore(
+        "https://mock-upstash-88.local",
+        "tok-88",
+        { breakerDurationMs: 25 },
+      );
+      await store.syncKeys([
+        {
+          id: "k-fo-grad",
+          apiKey: "sk-fo",
+          accountId: "acc-fo",
+          tier: 0,
+          weight: 10,
+          maxConcurrency: 3,
+        },
+      ]);
+
+      // Seed L1 into expired RATE_LIMITED and release ghost token while Redis is down
+      redisUp = false;
+      await store.releaseKey("k-fo-grad", "ghost-tok-before-outage", 429, 1000, "rl");
+      (store as any).pendingCooldownReconciliations.clear();
+      const memRec = (store as any).memoryFallback.records.get("k-fo-grad");
+      memRec.cooldownUntil = Date.now() - 25;
+
+      // Reserve + graduate canary in L1 while Redis is still down
+      const rFailOpen = await store.reserveKey();
+      expect(rFailOpen?.keyId).toBe("k-fo-grad");
+      const gradL1 = await store.acknowledgeHandshake("k-fo-grad", rFailOpen!.leaseToken);
+      expect(gradL1).toBe(true);
+      await store.releaseKey("k-fo-grad", rFailOpen!.leaseToken, 200, 0);
+
+      // Redis recovers: getKeyMetrics flushes pending ZREM + fail-open canary graduation immediately!
+      redisUp = true;
+      const metrics = await store.getKeyMetrics("k-fo-grad");
+      expect(metrics.inFlightRequests).toBe(0);
+      expect(metrics.state).toBe("ACTIVE");
+      expect(metrics.consecutive429s).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 4. Nested duplicate-key smuggling inside browserInfo/search/message & >16KB text/plain floods on /v2/ask return HTTP 413
+    const app = await createApp(true);
+
+    const nestedBiRaw = `{"widgetId":"registered-valid-widget","message":"hi","browserInfo":{"k":"${"A".repeat(2500)}","k":"1"}}`;
+    const resBi = await app.handle(
+      new Request("http://localhost/v2/ask", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: nestedBiRaw,
+      }),
+    );
+    expect(resBi.status).toBe(413);
+    expect(((await resBi.json()) as any).error).toContain("browserInfo too large");
+
+    const nestedMsgRaw = `{"widgetId":"registered-valid-widget","message":{"k":"${"B".repeat(4200)}","k":"1"}}`;
+    const resMsg = await app.handle(
+      new Request("http://localhost/v2/ask", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: nestedMsgRaw,
+      }),
+    );
+    expect(resMsg.status).toBe(413);
+    expect(((await resMsg.json()) as any).error).toContain("message too long");
+
+    const plainFloodRes = await app.handle(
+      new Request("http://localhost/v2/ask", {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "P".repeat(25_000),
+      }),
+    );
+    expect(plainFloodRes.status).toBe(413);
+  });
+
+  it("VULN-89: Node handler rejects TRACE/TRACK/CONNECT (405 + Allow + 0 listener leak) & invalid HTTP method tokens (400), url-guard canonicalizes compressed IPv6 (0::1, 0::ffff:127.0.0.1), processDbQueue retains messages on transient 5xx/timeouts, and YouTube/multipart scrub & structure errors", async () => {
+    const { Readable } = await import("node:stream");
+    const nodeHandler = (await import("../lambda-src/handler")).default;
+    const { isBlockedPrivateOrInternalHost, isValidWidgetIconUrl } = await import(
+      "../lib/url-guard"
+    );
+    const { FallbackQueue, dbFallbackQueue } = await import(
+      "../lib/queue/fallback-queue"
+    );
+    const realChatStore: any = await import("../lib/chat-store?real-v89" as any);
+    const { handleYoutubeError } = await import(
+      "../src/endpoints/v1/youtube/yt-client"
+    );
+    const { google } = await import("googleapis");
+
+    // 1. Node serverless adapter rejects forbidden methods (405 + Allow) & malformed tokens (400) with zero EventEmitter listener leaks
+    const runNodeAdapter = async (method: string, origin?: string) => {
+      const stream: any = new Readable({ read() {} });
+      stream.push(null);
+      stream.url = "/v1/healthz";
+      stream.method = method;
+      stream.headers = {
+        host: "localhost",
+        ...(origin ? { origin } : {}),
+      };
+      stream.complete = true;
+      let rawOut = "";
+      const res: any = new (await import("node:events")).EventEmitter();
+      res.statusCode = 0;
+      res.headers = {} as Record<string, string>;
+      res.headersSent = false;
+      res.writableEnded = false;
+      res.destroyed = false;
+      res.setHeader = function (k: string, v: string) {
+        this.headers[k.toLowerCase()] = v;
+      };
+      res.getHeader = function (k: string) {
+        return this.headers[k.toLowerCase()];
+      };
+      res.write = function (chunk: any) {
+        this.headersSent = true;
+        rawOut += Buffer.from(chunk).toString("utf8");
+        return true;
+      };
+      res.end = function (chunk?: any) {
+        this.headersSent = true;
+        if (chunk) rawOut += Buffer.from(chunk).toString("utf8");
+        this.writableEnded = true;
+      };
+      await nodeHandler(stream, res);
+      return {
+        status: res.statusCode,
+        headers: res.headers,
+        body: rawOut ? JSON.parse(rawOut) : null,
+        reqListeners:
+          stream.listenerCount("aborted") + stream.listenerCount("close"),
+        resListeners: res.listenerCount("close"),
+      };
+    };
+
+    for (const forbidden of ["TRACE", "TRACK", "CONNECT"]) {
+      const r405 = await runNodeAdapter(forbidden, "https://example.com");
+      expect(r405.status).toBe(405);
+      expect(r405.headers["allow"]).toBe("GET, POST, OPTIONS");
+      expect(r405.headers["access-control-allow-origin"]).toBe("https://example.com");
+      expect(r405.body?.success).toBe(false);
+      expect(r405.reqListeners).toBe(0);
+      expect(r405.resListeners).toBe(0);
+    }
+    const r400Method = await runNodeAdapter("BAD METHOD");
+    expect(r400Method.status).toBe(400);
+    expect(r400Method.body?.success).toBe(false);
+    expect(r400Method.reqListeners).toBe(0);
+    expect(r400Method.resListeners).toBe(0);
+
+    // 2. Compressed non-RFC-5952 IPv6 loopback/mapped-metadata & empty DNS labels blocked
+    for (const host of [
+      "0::1",
+      "0:0::1",
+      "0::ffff:127.0.0.1",
+      "0:0::ffff:169.254.169.254",
+      "::1::1",
+      "evil..com",
+    ]) {
+      expect(isBlockedPrivateOrInternalHost(host)).toBe(true);
+    }
+    expect(isBlockedPrivateOrInternalHost("2606:4700:4700::1111")).toBe(false);
+    expect(isValidWidgetIconUrl("https://[2606:4700:4700::1111]/icon.png")).toBe(true);
+
+    // 3. processDbQueue retains queued messages on transient 503/timeout and replays on recovery; FallbackQueue cleans up replaced failed jobs
+    const q = new FallbackQueue<string>("test-idem", 10);
+    const j1 = q.enqueue("payload-1", {
+      idempotencyKey: "idem-replace",
+      maxAttempts: 1,
+      initialDelayMs: 0,
+    });
+    q.markFailed(j1.id, new Error("boom"));
+    expect(q.get(j1.id)?.status).toBe("failed");
+    const j2 = q.enqueue("payload-2", {
+      idempotencyKey: "idem-replace",
+      maxAttempts: 2,
+      initialDelayMs: 0,
+    });
+    expect(j2.id).not.toBe(j1.id);
+    expect(q.size).toBe(1); // Dead failed job removed cleanly
+
+    const prevSupaUrl = process.env.SUPABASE_URL;
+    const prevSupaKey = process.env.SUPABASE_SERVICE_KEY;
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    const origFetch = globalThis.fetch;
+    const origYoutube = google.youtube;
+    try {
+      process.env.SUPABASE_URL = "https://mock-supa-89.local";
+      process.env.SUPABASE_SERVICE_KEY = "mock-key-89";
+      process.env.ADMIN_TOKEN = "test-admin-v89";
+      dbFallbackQueue.clear();
+
+      let dbMode: "503" | "ok" | "fk_400" = "503";
+      let insertedRows = 0;
+      globalThis.fetch = (async (input: any) => {
+        const u = new URL(typeof input === "string" ? input : input.url);
+        if (u.hostname === "mock-supa-89.local") {
+          if (dbMode === "503") {
+            return new Response(
+              JSON.stringify({ message: "Service Unavailable", code: "PGRST002" }),
+              { status: 503, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (dbMode === "fk_400") {
+            return new Response(
+              JSON.stringify({ message: "violates foreign key constraint", code: "23503" }),
+              { status: 409, headers: { "content-type": "application/json" } },
+            );
+          }
+          insertedRows++;
+          return new Response("[]", {
+            status: 201,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return origFetch(input);
+      }) as any;
+
+      const queuedJob = dbFallbackQueue.enqueue(
+        {
+          threadId: "t-replay-89",
+          role: "user",
+          content: "transient 503 survivor",
+        },
+        { type: "db_chat_message", initialDelayMs: 0 },
+      );
+
+      // Transient 503 -> job MUST remain in dbFallbackQueue (failed: 1, succeeded: 0)
+      const firstDrain = await realChatStore.processDbQueue(undefined, 5);
+      expect(firstDrain.processed).toBe(1);
+      expect(firstDrain.failed).toBe(1);
+      expect(firstDrain.succeeded).toBe(0);
+      expect(dbFallbackQueue.get(queuedJob.id)?.status).toBe("pending");
+
+      // DB recovers -> job replays and succeeds with zero message loss
+      dbMode = "ok";
+      (dbFallbackQueue.get(queuedJob.id) as any).nextRetryAt = 0;
+      const recoveredDrain = await realChatStore.processDbQueue(undefined, 5);
+      expect(recoveredDrain.succeeded).toBe(1);
+      expect(insertedRows).toBe(1);
+      expect(dbFallbackQueue.size).toBe(0);
+
+      // Permanent 23503 FK error -> discarded cleanly so queue never clogs
+      dbMode = "fk_400";
+      dbFallbackQueue.enqueue(
+        { threadId: "t-dead-fk", role: "user", content: "orphan" },
+        { type: "db_chat_message", initialDelayMs: 0 },
+      );
+      const fkDrain = await realChatStore.processDbQueue(undefined, 5);
+      expect(fkDrain.succeeded).toBe(1);
+      expect(dbFallbackQueue.size).toBe(0);
+
+      // 4. YouTube OAuth secret redaction + lone surrogate normalization + structured 400 on malformed multipart upload-icon
+      const setMock: any = { status: 200, headers: {} };
+      const ytErr = handleYoutubeError(
+        "auth/confirm",
+        new Error(
+          "Token exchange failed: GOCSPX-myTopSecret999 refresh=1//0gSecretRefreshTokenAbcdef123456 ?client_secret=leakSec&key=AIzaSyDummyGoogleApiKey1234567890",
+        ),
+        setMock,
+        "fallback",
+      );
+      expect(ytErr.message).not.toContain("GOCSPX-myTopSecret999");
+      expect(ytErr.message).not.toContain("0gSecretRefreshTokenAbcdef123456");
+      expect(ytErr.message).not.toContain("leakSec");
+      expect(ytErr.message).not.toContain("AIzaSyDummyGoogleApiKey1234567890");
+      expect(ytErr.message).toContain("[REDACTED]");
+
+      let capturedCommentText = "";
+      let capturedReplyText = "";
+      (google as any).youtube = () => ({
+        commentThreads: {
+          insert: async (args: any) => {
+            capturedCommentText =
+              args?.requestBody?.snippet?.topLevelComment?.snippet?.textOriginal ?? "";
+            return {
+              data: {
+                id: "c1",
+                snippet: {
+                  videoId: "v1",
+                  topLevelComment: {
+                    snippet: {
+                      textOriginal: capturedCommentText,
+                      publishedAt: "2026-11-29T00:00:00Z",
+                      updatedAt: "2026-11-29T00:00:00Z",
+                    },
+                  },
+                },
+              },
+            };
+          },
+        },
+        comments: {
+          insert: async (args: any) => {
+            capturedReplyText = args?.requestBody?.snippet?.textOriginal ?? "";
+            return { data: { id: "r1" } };
+          },
+        },
+      });
+
+      const app = await createApp(true);
+      const cRes = await app.handle(
+        new Request("http://localhost/v1/youtube/comment", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            accessToken: "valid-yt-tok",
+            videoId: "vid-1",
+            commentText: "댓글\uD800내용",
+          }),
+        }),
+      );
+      expect(cRes.status).toBe(200);
+      expect(capturedCommentText).toBe("댓글\uFFFD내용");
+
+      const rRes = await app.handle(
+        new Request("http://localhost/v1/youtube/reply", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            accessToken: "valid-yt-tok",
+            parentId: "pid-1",
+            text: "답글\uDC00내용",
+          }),
+        }),
+      );
+      expect(rRes.status).toBe(200);
+      expect(capturedReplyText).toBe("답글\uFFFD내용");
+
+      const badMpRes = await app.handle(
+        new Request("http://localhost/v2/admin/widgets/upload-icon", {
+          method: "POST",
+          headers: {
+            "content-type": "multipart/form-data",
+            "x-admin-token": "test-admin-v89",
+          },
+          body: "corrupted-boundaryless-multipart",
+        }),
+      );
+      expect(badMpRes.status).toBe(400);
+      const badMpJson = (await badMpRes.json()) as any;
+      expect(badMpJson.success).toBe(false);
+      expect(badMpJson.error).toContain("multipart/form-data");
+    } finally {
+      dbFallbackQueue.clear();
+      google.youtube = origYoutube;
+      globalThis.fetch = origFetch;
+      if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSupaUrl;
+      if (prevSupaKey === undefined) delete process.env.SUPABASE_SERVICE_KEY;
+      else process.env.SUPABASE_SERVICE_KEY = prevSupaKey;
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+    }
+  });
 });

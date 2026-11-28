@@ -159,6 +159,8 @@ async function readBoundedBodyText(
  * `{"junk":"<2500>","junk":"1"}`, `{"message":"<50KB>","message":"hi"}`,
  * `{"widgetId":"unreg","widgetId":"reg"}`) cannot bypass 413/403 guards.
  */
+export const RAW_OBJECT_FIELD_SPANS = Symbol.for("tokki.rawObjectFieldSpans");
+
 function inspectRootJsonObject(text: string): {
   rootPropCount: number;
   protoPayloadChars: number;
@@ -166,9 +168,11 @@ function inspectRootJsonObject(text: string): {
   maxKnownPrimaryRawChars: number;
   maxKnownAuxRawChars: number;
   duplicateValues: Map<string, unknown[]>;
+  objectFieldSpans: Record<string, number>;
 } {
   const firstSlice = new Map<string, [number, number]>();
   const duplicateValues = new Map<string, unknown[]>();
+  const objectFieldSpans: Record<string, number> = Object.create(null);
   let rootPropCount = 0;
   let protoPayloadChars = 0;
   let structuralWsChars = 0;
@@ -212,6 +216,7 @@ function inspectRootJsonObject(text: string): {
       maxKnownPrimaryRawChars: 0,
       maxKnownAuxRawChars: 0,
       duplicateValues,
+      objectFieldSpans,
     };
   }
   i++; // enter root '{'
@@ -242,6 +247,8 @@ function inspectRootJsonObject(text: string): {
     skipWs();
 
     const valStart = i;
+    const firstValChar = i < len ? text.charCodeAt(i) : 0;
+    const wsBeforeVal = structuralWsChars;
     let nested = 0;
     while (i < len) {
       const vc = text.charCodeAt(i);
@@ -270,6 +277,7 @@ function inspectRootJsonObject(text: string): {
     }
     const valEnd = i;
     const rawValSpan = valEnd - valStart;
+    const valNonWsSpan = Math.max(0, rawValSpan - (structuralWsChars - wsBeforeVal));
 
     let keyName: unknown;
     try {
@@ -278,6 +286,13 @@ function inspectRootJsonObject(text: string): {
       continue;
     }
     if (typeof keyName !== "string") continue;
+
+    if (firstValChar === 123 || firstValChar === 91) {
+      const prevSpan = objectFieldSpans[keyName] ?? 0;
+      if (valNonWsSpan > prevSpan) {
+        objectFieldSpans[keyName] = valNonWsSpan;
+      }
+    }
 
     if (
       keyName === "__proto__" ||
@@ -331,6 +346,7 @@ function inspectRootJsonObject(text: string): {
     maxKnownPrimaryRawChars,
     maxKnownAuxRawChars,
     duplicateValues,
+    objectFieldSpans,
   };
 }
 
@@ -496,6 +512,15 @@ export const createApp = async (serverless = false) => {
         };
       }
 
+      if (errStr.includes("INVALID_MULTIPART_FORM")) {
+        set.status = 400;
+        attachOriginCors();
+        return {
+          success: false,
+          error: "Bad Request: invalid multipart/form-data payload",
+        };
+      }
+
       if (code === "VALIDATION" || code === "PARSE") {
         let errPath = "/";
         try {
@@ -622,9 +647,14 @@ export const createApp = async (serverless = false) => {
           if (!adminToken || !timingSafeMatch(reqToken, adminToken)) {
             return {};
           }
-          const fd = await new Response(bytes as unknown as BodyInit, {
-            headers: { "content-type": rawCt },
-          }).formData();
+          let fd: FormData;
+          try {
+            fd = await new Response(bytes as unknown as BodyInit, {
+              headers: { "content-type": rawCt },
+            }).formData();
+          } catch {
+            throw new Error("INVALID_MULTIPART_FORM");
+          }
           const parsed: Record<string, unknown> = {};
           let multipartFieldCount = 0;
           fd.forEach((value, key) => {
@@ -652,7 +682,7 @@ export const createApp = async (serverless = false) => {
           });
           return parsed;
         }
-        // Non-upload routes must never buffer >1MB multipart streams
+        // Non-upload routes must never buffer >1MB multipart streams (and public widget routes cap non-JSON streams at 16KB)
         const normMpPath = normalizePathname(pathname);
         if (
           normMpPath.startsWith("/v2/admin/") &&
@@ -661,13 +691,15 @@ export const createApp = async (serverless = false) => {
           await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
           return {};
         }
-        const mpText = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
-        if (
-          mpText.length > 0 &&
-          (normMpPath === "/v2/ask" ||
-            normMpPath === "/v2/widget/create-thread" ||
-            normMpPath === "/v2/widget/view")
-        ) {
+        const isPublicWidgetMp =
+          normMpPath === "/v2/ask" ||
+          normMpPath === "/v2/widget/create-thread" ||
+          normMpPath === "/v2/widget/view";
+        const mpText = await readBoundedBodyText(
+          request,
+          isPublicWidgetMp ? 16_384 : MAX_REQUEST_BODY_SIZE,
+        );
+        if (mpText.length > 0 && isPublicWidgetMp) {
           return mpText;
         }
         return {};
@@ -759,6 +791,7 @@ export const createApp = async (serverless = false) => {
             maxKnownPrimaryRawChars,
             maxKnownAuxRawChars,
             duplicateValues,
+            objectFieldSpans,
           } = inspectRootJsonObject(text);
           const maxRootProps = reqPath === "/v2/ask" ? 32 : 12;
           const primaryRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16_000;
@@ -775,6 +808,14 @@ export const createApp = async (serverless = false) => {
             maxKnownAuxRawChars > auxRawLimit
           ) {
             throw new Error("PAYLOAD_TOO_LARGE");
+          }
+          for (const spanKey of Object.keys(objectFieldSpans)) {
+            Object.defineProperty(parsed, RAW_OBJECT_FIELD_SPANS, {
+              value: objectFieldSpans,
+              enumerable: false,
+              configurable: true,
+            });
+            break;
           }
           if (duplicateValues.size > 0) {
             const dupCharLimit = reqPath === "/v2/widget/view" ? 2000 : 4000;
@@ -822,7 +863,14 @@ export const createApp = async (serverless = false) => {
           await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
           return {};
         }
-        const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
+        const isPublicWidgetPlain =
+          reqPlainPath === "/v2/ask" ||
+          reqPlainPath === "/v2/widget/create-thread" ||
+          reqPlainPath === "/v2/widget/view";
+        const text = await readBoundedBodyText(
+          request,
+          isPublicWidgetPlain ? 16_384 : MAX_REQUEST_BODY_SIZE,
+        );
         if (!text) return undefined;
         return text;
       }
@@ -920,7 +968,14 @@ export const createApp = async (serverless = false) => {
           await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
           return {};
         }
-        const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
+        const isPublicWidgetOther =
+          reqOtherPath === "/v2/ask" ||
+          reqOtherPath === "/v2/widget/create-thread" ||
+          reqOtherPath === "/v2/widget/view";
+        const text = await readBoundedBodyText(
+          request,
+          isPublicWidgetOther ? 16_384 : MAX_REQUEST_BODY_SIZE,
+        );
         if (!text) return undefined;
         return text;
       }

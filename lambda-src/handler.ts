@@ -1,5 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createApp } from "../src/app";
+import { createApp, sanitizeCorsOrigin } from "../src/app";
+
+const HTTP_METHOD_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const FORBIDDEN_FETCH_METHODS = new Set(["CONNECT", "TRACE", "TRACK"]);
 
 let appPromise: ReturnType<typeof createApp> | null = null;
 
@@ -120,7 +123,21 @@ const toWebRequest = (
     }
   }
 
-  const method = (req.method ?? "GET").toUpperCase();
+  const method = String(req.method ?? "GET").trim().toUpperCase();
+  if (!method || method.length > 32 || !HTTP_METHOD_TOKEN_RE.test(method)) {
+    const badMethodErr: Error & { statusCode?: number } = new Error(
+      "Bad Request: invalid HTTP method",
+    );
+    badMethodErr.statusCode = 400;
+    throw badMethodErr;
+  }
+  if (FORBIDDEN_FETCH_METHODS.has(method)) {
+    const forbiddenMethodErr: Error & { statusCode?: number; allow?: string } =
+      new Error(`Method ${method} Not Allowed`);
+    forbiddenMethodErr.statusCode = 405;
+    forbiddenMethodErr.allow = "GET, POST, OPTIONS";
+    throw forbiddenMethodErr;
+  }
   const hasBody = method !== "GET" && method !== "HEAD";
 
   const controller = new AbortController();
@@ -152,13 +169,19 @@ const toWebRequest = (
     }
   };
 
-  const webReq = new Request(url, {
-    method,
-    headers,
-    duplex: hasBody ? "half" : undefined,
-    body: hasBody ? (req as any) : undefined,
-    signal: controller.signal,
-  } as RequestInit & { duplex?: "half" });
+  let webReq: Request;
+  try {
+    webReq = new Request(url, {
+      method,
+      headers,
+      duplex: hasBody ? "half" : undefined,
+      body: hasBody ? (req as any) : undefined,
+      signal: controller.signal,
+    } as RequestInit & { duplex?: "half" });
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 
   return { webReq, cleanup };
 };
@@ -288,23 +311,37 @@ export default async function handler(
     const webRes: Response = await app.handle(webReq);
     await writeWebResponse(res, webRes, webReq.signal);
   } catch (error: any) {
-    console.error("Serverless handler error:", error);
+    const status =
+      typeof error?.statusCode === "number" &&
+      error.statusCode >= 400 &&
+      error.statusCode < 600
+        ? error.statusCode
+        : 500;
+    if (status >= 500) {
+      console.error("Serverless handler error:", error);
+    }
     if (!res.headersSent) {
-      const status =
-        typeof error?.statusCode === "number" &&
-        error.statusCode >= 400 &&
-        error.statusCode < 600
-          ? error.statusCode
-          : 500;
       res.statusCode = status;
       res.setHeader("content-type", "application/json");
       res.setHeader("x-content-type-options", "nosniff");
+      if (typeof error?.allow === "string" && error.allow) {
+        res.setHeader("allow", error.allow);
+      }
+      const rawOrigin = req?.headers?.origin;
+      const safeOrigin = sanitizeCorsOrigin(
+        Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin,
+      );
+      if (safeOrigin) {
+        res.setHeader("access-control-allow-origin", safeOrigin);
+        res.setHeader("access-control-allow-credentials", "true");
+        res.setHeader("vary", "Origin");
+      }
       const isProd =
         process.env.NODE_ENV === "production" ||
         process.env.VERCEL_ENV === "production";
       res.end(
         JSON.stringify(
-          status === 400
+          status >= 400 && status < 500
             ? {
                 success: false,
                 error: error?.message || "Bad Request",

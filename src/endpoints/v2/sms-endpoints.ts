@@ -19,7 +19,7 @@ import { toWellFormedUtf16 } from "../../../lib/url-guard";
  * For bulk 명절 인사 to a contact list, use test/sms-local/send-greetings.ts
  * instead — it adds personalization + throttling + a dry-run preview.
  */
-import { timingSafeMatch } from "./widget-endpoints";
+import { redactUpstreamLlmError, timingSafeMatch } from "./widget-endpoints";
 
 export const v2SmsEndpoints = async (app: any) => {
   app.group("/v2", (app: any) => {
@@ -133,7 +133,9 @@ export const v2SmsEndpoints = async (app: any) => {
           }
           return { success: result.ok, ...result };
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+          const message = redactUpstreamLlmError(
+            err instanceof Error ? err.message : String(err),
+          );
           console.error("[v2/admin/sms/send] failed:", message);
           set.status = 502;
           return { success: false, error: message };

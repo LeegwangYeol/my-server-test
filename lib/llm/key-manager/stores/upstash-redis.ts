@@ -250,22 +250,28 @@ export class UpstashRedisKeyStore implements IKeyStore {
       return graduated;
     }
 
+    let l1PreGraduated = false;
     try {
+      const wasFailOpenLease = this.pendingFailOpenLeaseKeys.has(keyId);
+      if (wasFailOpenLease) {
+        l1PreGraduated = await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+        await this.flushPendingExhaustionsToRedis();
+      }
       const res = await this.evalLua(
         ACKNOWLEDGE_HANDSHAKE_LUA,
         [`openrouter:key:${keyId}`],
-        [leaseToken]
+        [leaseToken, l1PreGraduated ? '1' : '0']
       );
       this.recordSuccess();
       this.pendingCanaryGraduations.delete(keyId);
 
       // Mirror graduation to memory fallback
-      await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
-      return res === 'GRADUATED_ACTIVE';
+      const l1Graduated = l1PreGraduated || (await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken));
+      return res === 'GRADUATED_ACTIVE' || l1Graduated;
     } catch (err) {
       this.needsL1Reconcile = true;
       this.recordFailure(err);
-      const graduated = await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+      const graduated = l1PreGraduated || (await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken));
       if (graduated) {
         this.pendingCanaryGraduations.set(keyId, leaseToken);
       }
@@ -388,6 +394,16 @@ export class UpstashRedisKeyStore implements IKeyStore {
     }
 
     try {
+      if (
+        this.pendingPermanentExhaustions.size > 0 ||
+        this.pendingActiveResets.size > 0 ||
+        this.pendingCooldownReconciliations.has(keyId) ||
+        this.pendingLeaseRemovals.has(keyId) ||
+        this.pendingFailOpenLeaseKeys.has(keyId) ||
+        this.pendingCanaryGraduations.has(keyId)
+      ) {
+        await this.flushPendingExhaustionsToRedis();
+      }
       const now = Date.now();
       const hashKey = `openrouter:key:${keyId}`;
       const zsetKey = `openrouter:key:${keyId}:leases`;
@@ -907,7 +923,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
           await this.evalLua(
             ACKNOWLEDGE_HANDSHAKE_LUA,
             [`openrouter:key:${gradKeyId}`],
-            [canaryToken]
+            [canaryToken, '1']
           );
         }
         if (this.pendingCanaryGraduations.get(gradKeyId) === canaryToken) {

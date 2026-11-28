@@ -27,14 +27,14 @@ export function isBlockedPrivateOrInternalHost(
   rawHost: string,
   options?: { blockAllIpv6?: boolean },
 ): boolean {
-  const host = rawHost
+  let host = rawHost
     .trim()
     .toLowerCase()
     .replace(/^\[|\]$/g, "")
     .replace(/%(?:25)?[^/]+$/, "")
     .replace(/\.+$/, "");
 
-  if (!host) return true;
+  if (!host || host.includes("..")) return true;
   if (!host.includes(".") && !host.includes(":")) return true;
 
   if (
@@ -78,7 +78,12 @@ export function isBlockedPrivateOrInternalHost(
     host === "rbndr.us" ||
     host.endsWith(".rbndr.us") ||
     host === "1u.ms" ||
-    host.endsWith(".1u.ms")
+    host.endsWith(".1u.ms") ||
+    host.endsWith(".onion") ||
+    host.endsWith(".alt") ||
+    host.endsWith(".invalid") ||
+    host.endsWith(".in-addr.arpa") ||
+    host.endsWith(".ip6.arpa")
   ) {
     return true;
   }
@@ -98,6 +103,17 @@ export function isBlockedPrivateOrInternalHost(
 
   if (host.includes(":") || net.isIPv6(host)) {
     if (options?.blockAllIpv6) return true;
+    try {
+      // Canonicalize any compressed/mixed-case/dotted-IPv4 IPv6 representation (e.g. 0::1, 0::ffff:127.0.0.1)
+      // to strict RFC 5952 form via the WHATWG URL parser; fail closed on malformed colon strings.
+      const canonical = new URL(`http://[${host}]/`).hostname
+        .replace(/^\[|\]$/g, "")
+        .toLowerCase();
+      if (!canonical) return true;
+      host = canonical;
+    } catch {
+      return true;
+    }
     if (
       host === "::" ||
       host === "::1" ||
@@ -112,10 +128,12 @@ export function isBlockedPrivateOrInternalHost(
       host.startsWith("100::") ||
       host.startsWith("2001::") ||
       /^2001:0+:/i.test(host) ||
+      /^2001:0*1[0-9a-f]:/i.test(host) ||
       /^2001:0*2:/i.test(host) ||
       /^2001:0*2[0-9a-f]:/i.test(host) ||
       /^2001:0*db8(?::|$)/i.test(host) ||
-      /^3fff:(?::|0*[0-9a-f]{1,3}(?::|$))/i.test(host)
+      /^3fff:(?::|0*[0-9a-f]{1,3}(?::|$))/i.test(host) ||
+      /^5f00(?::|$)/i.test(host)
     ) {
       return true;
     }

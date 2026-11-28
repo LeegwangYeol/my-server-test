@@ -60,6 +60,11 @@ const BLOCKED_HOST_SUFFIXES = [
   ".lacolhost.com",
   ".rbndr.us",
   ".1u.ms",
+  ".onion",
+  ".alt",
+  ".invalid",
+  ".in-addr.arpa",
+  ".ip6.arpa",
 ];
 
 function isPrivateOrReservedIpv4(ip: string): boolean {

@@ -1,5 +1,6 @@
 import { Elysia, t } from "elysia";
 import { google } from "googleapis";
+import { toWellFormedUtf16 } from "../../../../lib/url-guard";
 import {
   executeYoutubeWithRetry,
   handleYoutubeError,
@@ -13,7 +14,7 @@ export const v1Comment = (app: any) => {
     async ({ body, set }: { body: any; set: any }) => {
       const accessToken = sanitizeYoutubeAccessToken(body?.accessToken);
       const videoId = String(body?.videoId ?? "").trim();
-      const commentText = String(body?.commentText ?? "")
+      const commentText = toWellFormedUtf16(String(body?.commentText ?? ""))
         .replace(/\x00+/g, "")
         .trim();
 

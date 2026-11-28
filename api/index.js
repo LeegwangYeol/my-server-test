@@ -701887,6 +701887,10 @@ var FallbackQueue = class {
         if (existingJob && existingJob.status !== "failed") {
           return existingJob;
         }
+        if (existingJob && existingJob.status === "failed") {
+          this.jobs.delete(existingId);
+          this.idempotencyMap.delete(idempotencyKey);
+        }
       }
     }
     if (this.jobs.size >= this.maxCapacity) {
@@ -702172,10 +702176,10 @@ function isPrivateOrReservedIpv4Octets(a, b, c = 0) {
   return a === 0 || a === 10 || a === 127 || a === 100 && b >= 64 && b <= 127 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 0 && (c === 0 || c === 2) || a === 192 && b === 168 || a === 198 && (b === 18 || b === 19 || b === 51 && c === 100) || a === 203 && b === 0 && c === 113 || a >= 224;
 }
 function isBlockedPrivateOrInternalHost(rawHost, options) {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "").replace(/\.+$/, "");
-  if (!host) return true;
+  let host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "").replace(/\.+$/, "");
+  if (!host || host.includes("..")) return true;
   if (!host.includes(".") && !host.includes(":")) return true;
-  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "instance-data" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me") || host === "localho.st" || host.endsWith(".localho.st") || host === "lacolhost.com" || host.endsWith(".lacolhost.com") || host === "rbndr.us" || host.endsWith(".rbndr.us") || host === "1u.ms" || host.endsWith(".1u.ms")) {
+  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "instance-data" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me") || host === "localho.st" || host.endsWith(".localho.st") || host === "lacolhost.com" || host.endsWith(".lacolhost.com") || host === "rbndr.us" || host.endsWith(".rbndr.us") || host === "1u.ms" || host.endsWith(".1u.ms") || host.endsWith(".onion") || host.endsWith(".alt") || host.endsWith(".invalid") || host.endsWith(".in-addr.arpa") || host.endsWith(".ip6.arpa")) {
     return true;
   }
   if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(host)) {
@@ -702190,7 +702194,14 @@ function isBlockedPrivateOrInternalHost(rawHost, options) {
   }
   if (host.includes(":") || import_net.default.isIPv6(host)) {
     if (options?.blockAllIpv6) return true;
-    if (host === "::" || host === "::1" || /^::0*[0-9a-f]{1,4}$/.test(host) || /^(?:0+:){7}[0-9a-f]{1,4}$/.test(host) || /^fe[89ab][0-9a-f]:/.test(host) || /^fe[cdef][0-9a-f]:/.test(host) || /^ff[0-9a-f]{2}:/.test(host) || host.startsWith("fc") || host.startsWith("fd") || /^0*64:ff9b:/i.test(host) || host.startsWith("100::") || host.startsWith("2001::") || /^2001:0+:/i.test(host) || /^2001:0*2:/i.test(host) || /^2001:0*2[0-9a-f]:/i.test(host) || /^2001:0*db8(?::|$)/i.test(host) || /^3fff:(?::|0*[0-9a-f]{1,3}(?::|$))/i.test(host)) {
+    try {
+      const canonical = new URL(`http://[${host}]/`).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      if (!canonical) return true;
+      host = canonical;
+    } catch {
+      return true;
+    }
+    if (host === "::" || host === "::1" || /^::0*[0-9a-f]{1,4}$/.test(host) || /^(?:0+:){7}[0-9a-f]{1,4}$/.test(host) || /^fe[89ab][0-9a-f]:/.test(host) || /^fe[cdef][0-9a-f]:/.test(host) || /^ff[0-9a-f]{2}:/.test(host) || host.startsWith("fc") || host.startsWith("fd") || /^0*64:ff9b:/i.test(host) || host.startsWith("100::") || host.startsWith("2001::") || /^2001:0+:/i.test(host) || /^2001:0*1[0-9a-f]:/i.test(host) || /^2001:0*2:/i.test(host) || /^2001:0*2[0-9a-f]:/i.test(host) || /^2001:0*db8(?::|$)/i.test(host) || /^3fff:(?::|0*[0-9a-f]{1,3}(?::|$))/i.test(host) || /^5f00(?::|$)/i.test(host)) {
       return true;
     }
     const sixToFour = host.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/);
@@ -702350,7 +702361,10 @@ function handleYoutubeError(label, error, set, fallbackMessage) {
   const status2 = extractYoutubeStatusCode(error);
   const rawMsg = typeof error?.message === "string" && error.message.trim() ? error.message.trim() : fallbackMessage;
   const sanitizedMsg = sliceWellFormedUtf16(
-    rawMsg.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]+/g, "[REDACTED]").replace(/([?&]access_token=)[^&\s"']+/gi, "$1[REDACTED]").trim(),
+    rawMsg.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]+/g, "[REDACTED]").replace(/\bGOCSPX-[A-Za-z0-9_-]+/g, "[REDACTED]").replace(/\b1\/\/[A-Za-z0-9._-]{10,}/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(
+      /([?&](?:access_token|refresh_token|client_secret|api_key|key)=)[^&\s"']+/gi,
+      "$1[REDACTED]"
+    ).trim(),
     500
   ) || fallbackMessage;
   console.error(
@@ -702569,7 +702583,7 @@ var v1Comment = (app) => {
     async ({ body, set }) => {
       const accessToken = sanitizeYoutubeAccessToken(body?.accessToken);
       const videoId = String(body?.videoId ?? "").trim();
-      const commentText = String(body?.commentText ?? "").replace(/\x00+/g, "").trim();
+      const commentText = toWellFormedUtf16(String(body?.commentText ?? "")).replace(/\x00+/g, "").trim();
       if (!videoId || videoId.length > 128 || /[\s\x00-\x1f\x7f]/.test(videoId)) {
         set.status = 400;
         return {
@@ -702954,7 +702968,7 @@ var v1Reply = (app) => {
     "/reply",
     async ({ body, set }) => {
       const parentId = String(body?.parentId ?? "").trim();
-      const text = String(body?.text ?? "").replace(/\x00+/g, "").trim();
+      const text = toWellFormedUtf16(String(body?.text ?? "")).replace(/\x00+/g, "").trim();
       const accessToken = sanitizeYoutubeAccessToken(body?.accessToken);
       if (!parentId || parentId.length > 256 || /[\s\x00-\x1f\x7f]/.test(parentId)) {
         set.status = 400;
@@ -714236,11 +714250,22 @@ if string.sub(hash, 1, 15) ~= "openrouter:key:" then
     hash = "openrouter:key:" .. hash
 end
 local lease_token = ARGV[1]
+local allow_failopen_grad = ARGV[2] == "1"
 
 local state = redis.call('HGET', hash, 'state') or 'ACTIVE'
 local canary_token = redis.call('HGET', hash, 'canary_token') or ''
 
-if state == 'WARMUP' and lease_token == canary_token then
+local can_graduate = (state == 'WARMUP' and (lease_token == canary_token or allow_failopen_grad))
+if not can_graduate and allow_failopen_grad and (state == 'RATE_LIMITED' or state == 'TRANSIENT_BACKOFF') then
+    local cooldown_until = tonumber(redis.call('HGET', hash, 'cooldown_until')) or 0
+    local rtime = redis.call('TIME')
+    local now = tonumber(rtime[1]) * 1000 + math.floor(tonumber(rtime[2]) / 1000)
+    if now >= cooldown_until then
+        can_graduate = true
+    end
+end
+
+if can_graduate then
     -- Canary test passed on handshake! Graduate immediately to ACTIVE
     redis.call('HSET', hash, 'state', 'ACTIVE')
     redis.call('HSET', hash, 'consecutive_429s', 0)
@@ -714551,20 +714576,26 @@ var UpstashRedisKeyStore = class {
       }
       return graduated;
     }
+    let l1PreGraduated = false;
     try {
+      const wasFailOpenLease = this.pendingFailOpenLeaseKeys.has(keyId);
+      if (wasFailOpenLease) {
+        l1PreGraduated = await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+        await this.flushPendingExhaustionsToRedis();
+      }
       const res = await this.evalLua(
         ACKNOWLEDGE_HANDSHAKE_LUA,
         [`openrouter:key:${keyId}`],
-        [leaseToken]
+        [leaseToken, l1PreGraduated ? "1" : "0"]
       );
       this.recordSuccess();
       this.pendingCanaryGraduations.delete(keyId);
-      await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
-      return res === "GRADUATED_ACTIVE";
+      const l1Graduated = l1PreGraduated || await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+      return res === "GRADUATED_ACTIVE" || l1Graduated;
     } catch (err) {
       this.needsL1Reconcile = true;
       this.recordFailure(err);
-      const graduated = await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
+      const graduated = l1PreGraduated || await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
       if (graduated) {
         this.pendingCanaryGraduations.set(keyId, leaseToken);
       }
@@ -714657,6 +714688,9 @@ var UpstashRedisKeyStore = class {
       return this.memoryFallback.getKeyMetrics(keyId);
     }
     try {
+      if (this.pendingPermanentExhaustions.size > 0 || this.pendingActiveResets.size > 0 || this.pendingCooldownReconciliations.has(keyId) || this.pendingLeaseRemovals.has(keyId) || this.pendingFailOpenLeaseKeys.has(keyId) || this.pendingCanaryGraduations.has(keyId)) {
+        await this.flushPendingExhaustionsToRedis();
+      }
       const now = Date.now();
       const hashKey = `openrouter:key:${keyId}`;
       const zsetKey = `openrouter:key:${keyId}:leases`;
@@ -715090,7 +715124,7 @@ var UpstashRedisKeyStore = class {
           await this.evalLua(
             ACKNOWLEDGE_HANDSHAKE_LUA,
             [`openrouter:key:${gradKeyId}`],
-            [canaryToken]
+            [canaryToken, "1"]
           );
         }
         if (this.pendingCanaryGraduations.get(gradKeyId) === canaryToken) {
@@ -715826,6 +715860,29 @@ async function appendMessage(threadId, role, content, options) {
     return false;
   }
 }
+function isTransientDbReplayError(err) {
+  if (!err) return false;
+  if (is429OrQuotaError(err)) return true;
+  if (typeof err === "object") {
+    const anyErr = err;
+    const rawStatus = Number(
+      anyErr.status ?? anyErr.statusCode ?? anyErr.response?.status ?? anyErr.response?.statusCode
+    );
+    if (Number.isFinite(rawStatus) && (rawStatus >= 500 || rawStatus === 408)) {
+      return true;
+    }
+    const code = String(anyErr.code ?? anyErr.error?.code ?? "").toUpperCase();
+    if (/^PGRST00[0-3]$/.test(code) || /^08[0-9A-Z]{3}$/.test(code) || /^57P0[1-3]$/.test(code) || code === "53300" || code === "ETIMEDOUT" || code === "ECONNRESET" || code === "ECONNREFUSED" || code === "UND_ERR_CONNECT_TIMEOUT" || code === "UND_ERR_SOCKET") {
+      return true;
+    }
+    const name = String(anyErr.name ?? "");
+    if (name === "AbortError" || name === "TimeoutError") {
+      return true;
+    }
+  }
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes("timed out") || msg.includes("timeout") || msg.includes("fetch failed") || msg.includes("econnreset") || msg.includes("etimedout") || msg.includes("bad gateway") || msg.includes("service unavailable") || msg.includes("gateway timeout");
+}
 var defaultDbInsert = async (payload) => {
   try {
     const insertData = {
@@ -715838,22 +715895,22 @@ var defaultDbInsert = async (payload) => {
     }
     const { error } = await supabaseUntyped.from("chat_message").insert(insertData);
     if (error) {
-      if (is429OrQuotaError(error)) {
+      if (isTransientDbReplayError(error)) {
         throw error;
       }
       console.error(
-        "[chat-store] processDbQueue non-429 error:",
+        "[chat-store] processDbQueue permanent non-retriable error:",
         error.message
       );
       return true;
     }
     return true;
   } catch (err) {
-    if (is429OrQuotaError(err)) {
+    if (isTransientDbReplayError(err)) {
       throw err;
     }
     console.error(
-      "[chat-store] processDbQueue error:",
+      "[chat-store] processDbQueue permanent error:",
       err?.message || err
     );
     return true;
@@ -716437,6 +716494,7 @@ async function deleteWidget(id) {
 
 // src/endpoints/v2/widget-endpoints.ts
 var import_crypto9 = __toESM(require("crypto"));
+var RAW_OBJECT_FIELD_SPANS = /* @__PURE__ */ Symbol.for("tokki.rawObjectFieldSpans");
 var MAX_WIDGET_ID_CHARS2 = 100;
 var VIEW_KNOWN_KEYS = /* @__PURE__ */ new Set(["widgetId", "threadId"]);
 var CREATE_THREAD_KNOWN_KEYS = /* @__PURE__ */ new Set(["widgetId"]);
@@ -716452,6 +716510,7 @@ function checkUnknownFieldsLimit(body, allowedKeys, maxExtraChars = 2e3, maxTota
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return null;
   }
+  const rawObjSpans = body[RAW_OBJECT_FIELD_SPANS];
   const keys = Object.keys(body);
   if (keys.length > maxTotalKeys) {
     return `request contains too many fields (${keys.length} > ${maxTotalKeys})`;
@@ -716465,7 +716524,8 @@ function checkUnknownFieldsLimit(body, allowedKeys, maxExtraChars = 2e3, maxTota
       extraChars += val.length;
     } else if (val !== void 0 && val !== null) {
       try {
-        extraChars += (JSON.stringify(val) ?? "").length;
+        const serializedLen = (JSON.stringify(val) ?? "").length;
+        extraChars += Math.max(serializedLen, rawObjSpans?.[key] ?? 0);
       } catch {
         return "malformed extra payload field";
       }
@@ -716485,7 +716545,7 @@ function timingSafeMatch(a, b) {
 function redactUpstreamLlmError(raw, maxChars = 300) {
   const str = toWellFormedUtf16(typeof raw === "string" ? raw : String(raw ?? ""));
   const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(
-    /(\bx-api-key\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
+    /(\b(?:x-api-key|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
     "$1[REDACTED]"
   ).replace(/(\bhttps?:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2").replace(
     /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
@@ -716533,6 +716593,7 @@ var v2WidgetEndpoints = async (app) => {
           set.status = 400;
           return { success: false, error: "request body must be a JSON object" };
         }
+        const viewObjSpans = body && typeof body === "object" ? body[RAW_OBJECT_FIELD_SPANS] : void 0;
         const rawWidgetId = body?.widgetId;
         const rawThreadId = body?.threadId;
         if (rawWidgetId !== void 0 && rawWidgetId !== null) {
@@ -716552,11 +716613,12 @@ var v2WidgetEndpoints = async (app) => {
               set.status = 400;
               return { success: false, error: "malformed widgetId payload" };
             }
-            if (raw.length > MAX_VIEW_AUX_CHARS) {
+            const widLen = Math.max(raw.length, viewObjSpans?.widgetId ?? 0);
+            if (widLen > MAX_VIEW_AUX_CHARS) {
               set.status = 413;
               return {
                 success: false,
-                error: `widgetId too large (${raw.length} > ${MAX_VIEW_AUX_CHARS} chars)`
+                error: `widgetId too large (${widLen} > ${MAX_VIEW_AUX_CHARS} chars)`
               };
             }
             set.status = 400;
@@ -716580,11 +716642,12 @@ var v2WidgetEndpoints = async (app) => {
               set.status = 400;
               return { success: false, error: "malformed threadId payload" };
             }
-            if (raw.length > MAX_VIEW_AUX_CHARS) {
+            const tidLen = Math.max(raw.length, viewObjSpans?.threadId ?? 0);
+            if (tidLen > MAX_VIEW_AUX_CHARS) {
               set.status = 413;
               return {
                 success: false,
-                error: `threadId too large (${raw.length} > ${MAX_VIEW_AUX_CHARS} chars)`
+                error: `threadId too large (${tidLen} > ${MAX_VIEW_AUX_CHARS} chars)`
               };
             }
             set.status = 400;
@@ -716670,6 +716733,7 @@ var v2WidgetEndpoints = async (app) => {
           set.status = 403;
           return { success: false, error: "unregistered widget_id" };
         }
+        const ctObjSpans = body && typeof body === "object" ? body[RAW_OBJECT_FIELD_SPANS] : void 0;
         const rawWidgetId = body?.widgetId;
         if (rawWidgetId !== void 0 && rawWidgetId !== null) {
           if (typeof rawWidgetId === "string") {
@@ -716688,11 +716752,12 @@ var v2WidgetEndpoints = async (app) => {
               set.status = 403;
               return { success: false, error: "unregistered widget_id" };
             }
-            if (serializedWid.length > MAX_CREATE_THREAD_CHARS) {
+            const widLen = Math.max(serializedWid.length, ctObjSpans?.widgetId ?? 0);
+            if (widLen > MAX_CREATE_THREAD_CHARS) {
               set.status = 413;
               return {
                 success: false,
-                error: `widgetId too large (${serializedWid.length} > ${MAX_CREATE_THREAD_CHARS} chars)`
+                error: `widgetId too large (${widLen} > ${MAX_CREATE_THREAD_CHARS} chars)`
               };
             }
           }
@@ -716768,6 +716833,7 @@ var v2WidgetEndpoints = async (app) => {
             error: "unregistered widget_id \u2014 register it via /v2/admin/widgets/upsert first"
           };
         }
+        const rawObjSpans = body && typeof body === "object" ? body[RAW_OBJECT_FIELD_SPANS] : void 0;
         const rawWidgetId = body?.widgetId;
         if (rawWidgetId !== void 0 && rawWidgetId !== null) {
           if (typeof rawWidgetId === "string") {
@@ -716789,11 +716855,12 @@ var v2WidgetEndpoints = async (app) => {
                 error: "unregistered widget_id \u2014 register it via /v2/admin/widgets/upsert first"
               };
             }
-            if (serializedWid.length > MAX_MESSAGE_CHARS) {
+            const widLen = Math.max(serializedWid.length, rawObjSpans?.widgetId ?? 0);
+            if (widLen > MAX_MESSAGE_CHARS) {
               set.status = 413;
               return {
                 success: false,
-                error: `widgetId too large (${serializedWid.length} > ${MAX_MESSAGE_CHARS} chars)`
+                error: `widgetId too large (${widLen} > ${MAX_MESSAGE_CHARS} chars)`
               };
             }
           }
@@ -716821,11 +716888,12 @@ var v2WidgetEndpoints = async (app) => {
             set.status = 400;
             return { success: false, error: "malformed message payload" };
           }
-          if (serializedMsg.length > MAX_MESSAGE_CHARS) {
+          const msgLen = Math.max(serializedMsg.length, rawObjSpans?.message ?? 0);
+          if (msgLen > MAX_MESSAGE_CHARS) {
             set.status = 413;
             return {
               success: false,
-              error: `message too long (${serializedMsg.length} > ${MAX_MESSAGE_CHARS} chars)`
+              error: `message too long (${msgLen} > ${MAX_MESSAGE_CHARS} chars)`
             };
           }
           hasNonStringMessage = true;
@@ -716849,11 +716917,12 @@ var v2WidgetEndpoints = async (app) => {
               set.status = 400;
               return { success: false, error: "malformed threadId payload" };
             }
-            if (raw.length > MAX_AUX_CHARS) {
+            const tidLen = Math.max(raw.length, rawObjSpans?.threadId ?? 0);
+            if (tidLen > MAX_AUX_CHARS) {
               set.status = 413;
               return {
                 success: false,
-                error: `threadId too large (${raw.length} > ${MAX_AUX_CHARS} chars)`
+                error: `threadId too large (${tidLen} > ${MAX_AUX_CHARS} chars)`
               };
             }
             set.status = 400;
@@ -716868,11 +716937,12 @@ var v2WidgetEndpoints = async (app) => {
             set.status = 400;
             return { success: false, error: "malformed browserInfo payload" };
           }
-          if (raw.length > MAX_AUX_CHARS) {
+          const biLen = typeof body.browserInfo === "string" ? raw.length : Math.max(raw.length, rawObjSpans?.browserInfo ?? 0);
+          if (biLen > MAX_AUX_CHARS) {
             set.status = 413;
             return {
               success: false,
-              error: `browserInfo too large (${raw.length} > ${MAX_AUX_CHARS} chars)`
+              error: `browserInfo too large (${biLen} > ${MAX_AUX_CHARS} chars)`
             };
           }
         }
@@ -716884,11 +716954,12 @@ var v2WidgetEndpoints = async (app) => {
             set.status = 400;
             return { success: false, error: "malformed search payload" };
           }
-          if (raw.length > MAX_AUX_CHARS) {
+          const searchLen = typeof body.search === "string" ? raw.length : Math.max(raw.length, rawObjSpans?.search ?? 0);
+          if (searchLen > MAX_AUX_CHARS) {
             set.status = 413;
             return {
               success: false,
-              error: `search options too large (${raw.length} > ${MAX_AUX_CHARS} chars)`
+              error: `search options too large (${searchLen} > ${MAX_AUX_CHARS} chars)`
             };
           }
         }
@@ -716900,11 +716971,12 @@ var v2WidgetEndpoints = async (app) => {
             set.status = 400;
             return { success: false, error: "malformed accessToken payload" };
           }
-          if (rawTok.length > MAX_MESSAGE_CHARS) {
+          const tokLen = typeof body.accessToken === "string" ? rawTok.length : Math.max(rawTok.length, rawObjSpans?.accessToken ?? 0);
+          if (tokLen > MAX_MESSAGE_CHARS) {
             set.status = 413;
             return {
               success: false,
-              error: `accessToken too large (${rawTok.length} > ${MAX_MESSAGE_CHARS} chars)`
+              error: `accessToken too large (${tokLen} > ${MAX_MESSAGE_CHARS} chars)`
             };
           }
         }
@@ -718228,7 +718300,9 @@ var v2MailEndpoints = async (app) => {
           if (!success) set.status = 502;
           return { success, ...result };
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+          const message = redactUpstreamLlmError(
+            err instanceof Error ? err.message : String(err)
+          );
           console.error("[v2/admin/mail/send] failed:", message);
           set.status = 502;
           return { success: false, error: message };
@@ -718718,7 +718792,9 @@ var v2SmsEndpoints = async (app) => {
           }
           return { success: result.ok, ...result };
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+          const message = redactUpstreamLlmError(
+            err instanceof Error ? err.message : String(err)
+          );
           console.error("[v2/admin/sms/send] failed:", message);
           set.status = 502;
           return { success: false, error: message };
@@ -718792,7 +718868,12 @@ var BLOCKED_HOST_SUFFIXES = [
   ".localho.st",
   ".lacolhost.com",
   ".rbndr.us",
-  ".1u.ms"
+  ".1u.ms",
+  ".onion",
+  ".alt",
+  ".invalid",
+  ".in-addr.arpa",
+  ".ip6.arpa"
 ];
 function isPrivateOrReservedIpv4(ip) {
   const parts = ip.split(".").map((x) => Number(x));
@@ -719837,9 +719918,11 @@ async function readBoundedBodyText(request, maxBytes) {
   if (bytes.byteLength === 0) return "";
   return new TextDecoder("utf-8").decode(bytes);
 }
+var RAW_OBJECT_FIELD_SPANS2 = /* @__PURE__ */ Symbol.for("tokki.rawObjectFieldSpans");
 function inspectRootJsonObject(text) {
   const firstSlice = /* @__PURE__ */ new Map();
   const duplicateValues = /* @__PURE__ */ new Map();
+  const objectFieldSpans = /* @__PURE__ */ Object.create(null);
   let rootPropCount = 0;
   let protoPayloadChars = 0;
   let structuralWsChars = 0;
@@ -719879,7 +719962,8 @@ function inspectRootJsonObject(text) {
       structuralWsChars,
       maxKnownPrimaryRawChars: 0,
       maxKnownAuxRawChars: 0,
-      duplicateValues
+      duplicateValues,
+      objectFieldSpans
     };
   }
   i++;
@@ -719906,6 +719990,8 @@ function inspectRootJsonObject(text) {
     i++;
     skipWs();
     const valStart = i;
+    const firstValChar = i < len ? text.charCodeAt(i) : 0;
+    const wsBeforeVal = structuralWsChars;
     let nested = 0;
     while (i < len) {
       const vc = text.charCodeAt(i);
@@ -719934,6 +720020,7 @@ function inspectRootJsonObject(text) {
     }
     const valEnd = i;
     const rawValSpan = valEnd - valStart;
+    const valNonWsSpan = Math.max(0, rawValSpan - (structuralWsChars - wsBeforeVal));
     let keyName;
     try {
       keyName = JSON.parse(text.slice(keyStart, keyEnd));
@@ -719941,6 +720028,12 @@ function inspectRootJsonObject(text) {
       continue;
     }
     if (typeof keyName !== "string") continue;
+    if (firstValChar === 123 || firstValChar === 91) {
+      const prevSpan = objectFieldSpans[keyName] ?? 0;
+      if (valNonWsSpan > prevSpan) {
+        objectFieldSpans[keyName] = valNonWsSpan;
+      }
+    }
     if (keyName === "__proto__" || keyName === "constructor" || keyName === "prototype") {
       protoPayloadChars += keyEnd - keyStart + rawValSpan;
     } else if (keyName === "message" || keyName === "widgetId" || keyName === "accessToken") {
@@ -719978,7 +720071,8 @@ function inspectRootJsonObject(text) {
     structuralWsChars,
     maxKnownPrimaryRawChars,
     maxKnownAuxRawChars,
-    duplicateValues
+    duplicateValues,
+    objectFieldSpans
   };
 }
 var createApp = async (serverless = false) => {
@@ -720115,6 +720209,14 @@ var createApp = async (serverless = false) => {
         error: `Payload Too Large: request body exceeds ${is2Mb ? "2MB" : "1MB"} limit`
       };
     }
+    if (errStr.includes("INVALID_MULTIPART_FORM")) {
+      set.status = 400;
+      attachOriginCors();
+      return {
+        success: false,
+        error: "Bad Request: invalid multipart/form-data payload"
+      };
+    }
     if (code === "VALIDATION" || code === "PARSE") {
       let errPath = "/";
       try {
@@ -720218,9 +720320,14 @@ var createApp = async (serverless = false) => {
         if (!adminToken || !timingSafeMatch(reqToken, adminToken)) {
           return {};
         }
-        const fd = await new Response(bytes, {
-          headers: { "content-type": rawCt }
-        }).formData();
+        let fd;
+        try {
+          fd = await new Response(bytes, {
+            headers: { "content-type": rawCt }
+          }).formData();
+        } catch {
+          throw new Error("INVALID_MULTIPART_FORM");
+        }
         const parsed = {};
         let multipartFieldCount = 0;
         fd.forEach((value, key) => {
@@ -720249,8 +720356,12 @@ var createApp = async (serverless = false) => {
         await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
         return {};
       }
-      const mpText = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
-      if (mpText.length > 0 && (normMpPath === "/v2/ask" || normMpPath === "/v2/widget/create-thread" || normMpPath === "/v2/widget/view")) {
+      const isPublicWidgetMp = normMpPath === "/v2/ask" || normMpPath === "/v2/widget/create-thread" || normMpPath === "/v2/widget/view";
+      const mpText = await readBoundedBodyText(
+        request,
+        isPublicWidgetMp ? 16384 : MAX_REQUEST_BODY_SIZE
+      );
+      if (mpText.length > 0 && isPublicWidgetMp) {
         return mpText;
       }
       return {};
@@ -720325,7 +720436,8 @@ var createApp = async (serverless = false) => {
           structuralWsChars,
           maxKnownPrimaryRawChars,
           maxKnownAuxRawChars,
-          duplicateValues
+          duplicateValues,
+          objectFieldSpans
         } = inspectRootJsonObject(text);
         const maxRootProps = reqPath === "/v2/ask" ? 32 : 12;
         const primaryRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16e3;
@@ -720333,6 +720445,14 @@ var createApp = async (serverless = false) => {
         const askMsgHandlesLimit = reqPath === "/v2/ask" && typeof parsed.message === "string" && parsed.message.length > 4e3;
         if (rootPropCount > maxRootProps || protoPayloadChars > protoLimit || structuralWsChars > 2e3 || !askMsgHandlesLimit && maxKnownPrimaryRawChars > primaryRawLimit || maxKnownAuxRawChars > auxRawLimit) {
           throw new Error("PAYLOAD_TOO_LARGE");
+        }
+        for (const spanKey of Object.keys(objectFieldSpans)) {
+          Object.defineProperty(parsed, RAW_OBJECT_FIELD_SPANS2, {
+            value: objectFieldSpans,
+            enumerable: false,
+            configurable: true
+          });
+          break;
         }
         if (duplicateValues.size > 0) {
           const dupCharLimit = reqPath === "/v2/widget/view" ? 2e3 : 4e3;
@@ -720372,7 +720492,11 @@ var createApp = async (serverless = false) => {
         await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
         return {};
       }
-      const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
+      const isPublicWidgetPlain = reqPlainPath === "/v2/ask" || reqPlainPath === "/v2/widget/create-thread" || reqPlainPath === "/v2/widget/view";
+      const text = await readBoundedBodyText(
+        request,
+        isPublicWidgetPlain ? 16384 : MAX_REQUEST_BODY_SIZE
+      );
       if (!text) return void 0;
       return text;
     }
@@ -720450,7 +720574,11 @@ var createApp = async (serverless = false) => {
         await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
         return {};
       }
-      const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
+      const isPublicWidgetOther = reqOtherPath === "/v2/ask" || reqOtherPath === "/v2/widget/create-thread" || reqOtherPath === "/v2/widget/view";
+      const text = await readBoundedBodyText(
+        request,
+        isPublicWidgetOther ? 16384 : MAX_REQUEST_BODY_SIZE
+      );
       if (!text) return void 0;
       return text;
     }
@@ -720507,6 +720635,8 @@ var createApp = async (serverless = false) => {
 };
 
 // lambda-src/handler.ts
+var HTTP_METHOD_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+var FORBIDDEN_FETCH_METHODS = /* @__PURE__ */ new Set(["CONNECT", "TRACE", "TRACK"]);
 var appPromise = null;
 var getApp = () => {
   if (!appPromise) {
@@ -720602,7 +720732,20 @@ var toWebRequest = (req, res) => {
       }
     }
   }
-  const method = (req.method ?? "GET").toUpperCase();
+  const method = String(req.method ?? "GET").trim().toUpperCase();
+  if (!method || method.length > 32 || !HTTP_METHOD_TOKEN_RE.test(method)) {
+    const badMethodErr = new Error(
+      "Bad Request: invalid HTTP method"
+    );
+    badMethodErr.statusCode = 400;
+    throw badMethodErr;
+  }
+  if (FORBIDDEN_FETCH_METHODS.has(method)) {
+    const forbiddenMethodErr = new Error(`Method ${method} Not Allowed`);
+    forbiddenMethodErr.statusCode = 405;
+    forbiddenMethodErr.allow = "GET, POST, OPTIONS";
+    throw forbiddenMethodErr;
+  }
   const hasBody = method !== "GET" && method !== "HEAD";
   const controller = new AbortController();
   const onAbort = () => controller.abort();
@@ -720630,13 +720773,19 @@ var toWebRequest = (req, res) => {
       res.off("close", onResClose);
     }
   };
-  const webReq = new Request(url, {
-    method,
-    headers,
-    duplex: hasBody ? "half" : void 0,
-    body: hasBody ? req : void 0,
-    signal: controller.signal
-  });
+  let webReq;
+  try {
+    webReq = new Request(url, {
+      method,
+      headers,
+      duplex: hasBody ? "half" : void 0,
+      body: hasBody ? req : void 0,
+      signal: controller.signal
+    });
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
   return { webReq, cleanup };
 };
 var writeWebResponse = async (res, webRes, signal) => {
@@ -720750,16 +720899,30 @@ async function handler(req, res) {
     const webRes = await app.handle(webReq);
     await writeWebResponse(res, webRes, webReq.signal);
   } catch (error) {
-    console.error("Serverless handler error:", error);
+    const status2 = typeof error?.statusCode === "number" && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 500;
+    if (status2 >= 500) {
+      console.error("Serverless handler error:", error);
+    }
     if (!res.headersSent) {
-      const status2 = typeof error?.statusCode === "number" && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 500;
       res.statusCode = status2;
       res.setHeader("content-type", "application/json");
       res.setHeader("x-content-type-options", "nosniff");
+      if (typeof error?.allow === "string" && error.allow) {
+        res.setHeader("allow", error.allow);
+      }
+      const rawOrigin = req?.headers?.origin;
+      const safeOrigin = sanitizeCorsOrigin(
+        Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin
+      );
+      if (safeOrigin) {
+        res.setHeader("access-control-allow-origin", safeOrigin);
+        res.setHeader("access-control-allow-credentials", "true");
+        res.setHeader("vary", "Origin");
+      }
       const isProd = process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production";
       res.end(
         JSON.stringify(
-          status2 === 400 ? {
+          status2 >= 400 && status2 < 500 ? {
             success: false,
             error: error?.message || "Bad Request"
           } : {

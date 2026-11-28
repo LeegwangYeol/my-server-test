@@ -387,6 +387,52 @@ export async function appendMessage(
   }
 }
 
+function isTransientDbReplayError(err: unknown): boolean {
+  if (!err) return false;
+  if (is429OrQuotaError(err)) return true;
+  if (typeof err === "object") {
+    const anyErr = err as Record<string, any>;
+    const rawStatus = Number(
+      anyErr.status ??
+        anyErr.statusCode ??
+        anyErr.response?.status ??
+        anyErr.response?.statusCode,
+    );
+    if (Number.isFinite(rawStatus) && (rawStatus >= 500 || rawStatus === 408)) {
+      return true;
+    }
+    const code = String(anyErr.code ?? anyErr.error?.code ?? "").toUpperCase();
+    if (
+      /^PGRST00[0-3]$/.test(code) ||
+      /^08[0-9A-Z]{3}$/.test(code) ||
+      /^57P0[1-3]$/.test(code) ||
+      code === "53300" ||
+      code === "ETIMEDOUT" ||
+      code === "ECONNRESET" ||
+      code === "ECONNREFUSED" ||
+      code === "UND_ERR_CONNECT_TIMEOUT" ||
+      code === "UND_ERR_SOCKET"
+    ) {
+      return true;
+    }
+    const name = String(anyErr.name ?? "");
+    if (name === "AbortError" || name === "TimeoutError") {
+      return true;
+    }
+  }
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("timed out") ||
+    msg.includes("timeout") ||
+    msg.includes("fetch failed") ||
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("bad gateway") ||
+    msg.includes("service unavailable") ||
+    msg.includes("gateway timeout")
+  );
+}
+
 const defaultDbInsert = async (payload: {
   threadId: string;
   role: ChatRole;
@@ -407,22 +453,22 @@ const defaultDbInsert = async (payload: {
       .insert(insertData);
 
     if (error) {
-      if (is429OrQuotaError(error)) {
-        throw error; // throw so processPending/markFailed can extract Retry-After and record real error
+      if (isTransientDbReplayError(error)) {
+        throw error; // throw so processPending/markFailed retains the job and backs off
       }
       console.error(
-        "[chat-store] processDbQueue non-429 error:",
+        "[chat-store] processDbQueue permanent non-retriable error:",
         error.message,
       );
-      return true; // discard non-retriable error to prevent queue clog
+      return true; // discard permanent 4xx/FK schema error to prevent queue clog
     }
     return true;
   } catch (err: any) {
-    if (is429OrQuotaError(err)) {
+    if (isTransientDbReplayError(err)) {
       throw err;
     }
     console.error(
-      "[chat-store] processDbQueue error:",
+      "[chat-store] processDbQueue permanent error:",
       err?.message || err,
     );
     return true;

@@ -12,7 +12,7 @@ import { toWellFormedUtf16 } from "../../../lib/url-guard";
  * capability (open-relay / spam), so the endpoint is fail-closed: when
  * neither token is set it refuses to run.
  */
-import { timingSafeMatch } from "./widget-endpoints";
+import { redactUpstreamLlmError, timingSafeMatch } from "./widget-endpoints";
 
 export const v2MailEndpoints = async (app: any) => {
   app.group("/v2", (app: any) => {
@@ -166,7 +166,9 @@ export const v2MailEndpoints = async (app: any) => {
           if (!success) set.status = 502;
           return { success, ...result };
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+          const message = redactUpstreamLlmError(
+            err instanceof Error ? err.message : String(err),
+          );
           console.error("[v2/admin/mail/send] failed:", message);
           set.status = 502;
           return { success: false, error: message };

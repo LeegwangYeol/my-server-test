@@ -29,6 +29,7 @@ import {
 } from "../../../lib/url-guard";
 import { dbFallbackQueue, is429OrQuotaError } from "../../../lib/queue/fallback-queue";
 
+const RAW_OBJECT_FIELD_SPANS = Symbol.for("tokki.rawObjectFieldSpans");
 const MAX_WIDGET_ID_CHARS = 100;
 const VIEW_KNOWN_KEYS = new Set(["widgetId", "threadId"]);
 const CREATE_THREAD_KNOWN_KEYS = new Set(["widgetId"]);
@@ -50,6 +51,9 @@ function checkUnknownFieldsLimit(
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return null;
   }
+  const rawObjSpans = (body as any)[RAW_OBJECT_FIELD_SPANS] as
+    | Record<string, number>
+    | undefined;
   const keys = Object.keys(body as Record<string, unknown>);
   if (keys.length > maxTotalKeys) {
     return `request contains too many fields (${keys.length} > ${maxTotalKeys})`;
@@ -63,7 +67,8 @@ function checkUnknownFieldsLimit(
       extraChars += val.length;
     } else if (val !== undefined && val !== null) {
       try {
-        extraChars += (JSON.stringify(val) ?? "").length;
+        const serializedLen = (JSON.stringify(val) ?? "").length;
+        extraChars += Math.max(serializedLen, rawObjSpans?.[key] ?? 0);
       } catch {
         return "malformed extra payload field";
       }
@@ -101,7 +106,7 @@ export function redactUpstreamLlmError(raw: unknown, maxChars = 300): string {
     .replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]")
     .replace(
-      /(\bx-api-key\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
+      /(\b(?:x-api-key|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
       "$1[REDACTED]",
     )
     .replace(/(\bhttps?:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2")
@@ -198,6 +203,10 @@ export const v2WidgetEndpoints = async (app: any) => {
           return { success: false, error: "request body must be a JSON object" };
         }
 
+        const viewObjSpans =
+          body && typeof body === "object"
+            ? ((body as any)[RAW_OBJECT_FIELD_SPANS] as Record<string, number> | undefined)
+            : undefined;
         const rawWidgetId = body?.widgetId;
         const rawThreadId = body?.threadId;
 
@@ -218,11 +227,12 @@ export const v2WidgetEndpoints = async (app: any) => {
               set.status = 400;
               return { success: false, error: "malformed widgetId payload" };
             }
-            if (raw.length > MAX_VIEW_AUX_CHARS) {
+            const widLen = Math.max(raw.length, viewObjSpans?.widgetId ?? 0);
+            if (widLen > MAX_VIEW_AUX_CHARS) {
               set.status = 413;
               return {
                 success: false,
-                error: `widgetId too large (${raw.length} > ${MAX_VIEW_AUX_CHARS} chars)`,
+                error: `widgetId too large (${widLen} > ${MAX_VIEW_AUX_CHARS} chars)`,
               };
             }
             set.status = 400;
@@ -247,11 +257,12 @@ export const v2WidgetEndpoints = async (app: any) => {
               set.status = 400;
               return { success: false, error: "malformed threadId payload" };
             }
-            if (raw.length > MAX_VIEW_AUX_CHARS) {
+            const tidLen = Math.max(raw.length, viewObjSpans?.threadId ?? 0);
+            if (tidLen > MAX_VIEW_AUX_CHARS) {
               set.status = 413;
               return {
                 success: false,
-                error: `threadId too large (${raw.length} > ${MAX_VIEW_AUX_CHARS} chars)`,
+                error: `threadId too large (${tidLen} > ${MAX_VIEW_AUX_CHARS} chars)`,
               };
             }
             set.status = 400;
@@ -364,6 +375,10 @@ export const v2WidgetEndpoints = async (app: any) => {
           return { success: false, error: "unregistered widget_id" };
         }
 
+        const ctObjSpans =
+          body && typeof body === "object"
+            ? ((body as any)[RAW_OBJECT_FIELD_SPANS] as Record<string, number> | undefined)
+            : undefined;
         const rawWidgetId = body?.widgetId;
         if (rawWidgetId !== undefined && rawWidgetId !== null) {
           if (typeof rawWidgetId === "string") {
@@ -382,11 +397,12 @@ export const v2WidgetEndpoints = async (app: any) => {
               set.status = 403;
               return { success: false, error: "unregistered widget_id" };
             }
-            if (serializedWid.length > MAX_CREATE_THREAD_CHARS) {
+            const widLen = Math.max(serializedWid.length, ctObjSpans?.widgetId ?? 0);
+            if (widLen > MAX_CREATE_THREAD_CHARS) {
               set.status = 413;
               return {
                 success: false,
-                error: `widgetId too large (${serializedWid.length} > ${MAX_CREATE_THREAD_CHARS} chars)`,
+                error: `widgetId too large (${widLen} > ${MAX_CREATE_THREAD_CHARS} chars)`,
               };
             }
           }
@@ -476,6 +492,11 @@ export const v2WidgetEndpoints = async (app: any) => {
           };
         }
 
+        const rawObjSpans =
+          body && typeof body === "object"
+            ? ((body as any)[RAW_OBJECT_FIELD_SPANS] as Record<string, number> | undefined)
+            : undefined;
+
         const rawWidgetId = body?.widgetId;
         if (rawWidgetId !== undefined && rawWidgetId !== null) {
           if (typeof rawWidgetId === "string") {
@@ -498,11 +519,12 @@ export const v2WidgetEndpoints = async (app: any) => {
                   "unregistered widget_id — register it via /v2/admin/widgets/upsert first",
               };
             }
-            if (serializedWid.length > MAX_MESSAGE_CHARS) {
+            const widLen = Math.max(serializedWid.length, rawObjSpans?.widgetId ?? 0);
+            if (widLen > MAX_MESSAGE_CHARS) {
               set.status = 413;
               return {
                 success: false,
-                error: `widgetId too large (${serializedWid.length} > ${MAX_MESSAGE_CHARS} chars)`,
+                error: `widgetId too large (${widLen} > ${MAX_MESSAGE_CHARS} chars)`,
               };
             }
           }
@@ -532,11 +554,12 @@ export const v2WidgetEndpoints = async (app: any) => {
             set.status = 400;
             return { success: false, error: "malformed message payload" };
           }
-          if (serializedMsg.length > MAX_MESSAGE_CHARS) {
+          const msgLen = Math.max(serializedMsg.length, rawObjSpans?.message ?? 0);
+          if (msgLen > MAX_MESSAGE_CHARS) {
             set.status = 413;
             return {
               success: false,
-              error: `message too long (${serializedMsg.length} > ${MAX_MESSAGE_CHARS} chars)`,
+              error: `message too long (${msgLen} > ${MAX_MESSAGE_CHARS} chars)`,
             };
           }
           hasNonStringMessage = true;
@@ -562,11 +585,12 @@ export const v2WidgetEndpoints = async (app: any) => {
               set.status = 400;
               return { success: false, error: "malformed threadId payload" };
             }
-            if (raw.length > MAX_AUX_CHARS) {
+            const tidLen = Math.max(raw.length, rawObjSpans?.threadId ?? 0);
+            if (tidLen > MAX_AUX_CHARS) {
               set.status = 413;
               return {
                 success: false,
-                error: `threadId too large (${raw.length} > ${MAX_AUX_CHARS} chars)`,
+                error: `threadId too large (${tidLen} > ${MAX_AUX_CHARS} chars)`,
               };
             }
             set.status = 400;
@@ -584,11 +608,15 @@ export const v2WidgetEndpoints = async (app: any) => {
             set.status = 400;
             return { success: false, error: "malformed browserInfo payload" };
           }
-          if (raw.length > MAX_AUX_CHARS) {
+          const biLen =
+            typeof body.browserInfo === "string"
+              ? raw.length
+              : Math.max(raw.length, rawObjSpans?.browserInfo ?? 0);
+          if (biLen > MAX_AUX_CHARS) {
             set.status = 413;
             return {
               success: false,
-              error: `browserInfo too large (${raw.length} > ${MAX_AUX_CHARS} chars)`,
+              error: `browserInfo too large (${biLen} > ${MAX_AUX_CHARS} chars)`,
             };
           }
         }
@@ -603,11 +631,15 @@ export const v2WidgetEndpoints = async (app: any) => {
             set.status = 400;
             return { success: false, error: "malformed search payload" };
           }
-          if (raw.length > MAX_AUX_CHARS) {
+          const searchLen =
+            typeof body.search === "string"
+              ? raw.length
+              : Math.max(raw.length, rawObjSpans?.search ?? 0);
+          if (searchLen > MAX_AUX_CHARS) {
             set.status = 413;
             return {
               success: false,
-              error: `search options too large (${raw.length} > ${MAX_AUX_CHARS} chars)`,
+              error: `search options too large (${searchLen} > ${MAX_AUX_CHARS} chars)`,
             };
           }
         }
@@ -622,11 +654,15 @@ export const v2WidgetEndpoints = async (app: any) => {
             set.status = 400;
             return { success: false, error: "malformed accessToken payload" };
           }
-          if (rawTok.length > MAX_MESSAGE_CHARS) {
+          const tokLen =
+            typeof body.accessToken === "string"
+              ? rawTok.length
+              : Math.max(rawTok.length, rawObjSpans?.accessToken ?? 0);
+          if (tokLen > MAX_MESSAGE_CHARS) {
             set.status = 413;
             return {
               success: false,
-              error: `accessToken too large (${rawTok.length} > ${MAX_MESSAGE_CHARS} chars)`,
+              error: `accessToken too large (${tokLen} > ${MAX_MESSAGE_CHARS} chars)`,
             };
           }
         }

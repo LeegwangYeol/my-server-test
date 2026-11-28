@@ -262,6 +262,10 @@ export class FallbackQueue<T = any> {
         if (existingJob && existingJob.status !== "failed") {
           return existingJob;
         }
+        if (existingJob && existingJob.status === "failed") {
+          this.jobs.delete(existingId);
+          this.idempotencyMap.delete(idempotencyKey);
+        }
       }
     }
 
