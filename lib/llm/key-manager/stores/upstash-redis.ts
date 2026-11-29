@@ -82,6 +82,12 @@ export class UpstashRedisKeyStore implements IKeyStore {
    */
   private readonly pendingFailOpenLeaseKeys = new Set<string>();
   /**
+   * Exact lease tokens issued by `memoryFallback.reserveKey` during a fail-open
+   * window, retained across concurrent `flushPendingExhaustionsToRedis` runs until
+   * `releaseKey` completes so in-flight canary handshakes never lose graduation provenance.
+   */
+  private readonly failOpenLeaseTokens = new Set<string>();
+  /**
    * Lease tokens released in L1 while Redis was unreachable or breaker-open,
    * flushed as atomic `ZREM` commands upon recovery so Redis never retains ghost
    * ZSET leases for up to 45s after 200/499 completion.
@@ -174,8 +180,8 @@ export class UpstashRedisKeyStore implements IKeyStore {
     if (this.isStorageBreakerOpen()) {
       this.needsL1Reconcile = true;
       const fbRes = await this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
-      if (fbRes?.keyId) {
-        this.pendingFailOpenLeaseKeys.add(fbRes.keyId);
+      if (fbRes?.keyId && fbRes.leaseToken) {
+        this.trackFailOpenLease(fbRes.keyId, fbRes.leaseToken);
       }
       return fbRes;
     }
@@ -230,8 +236,8 @@ export class UpstashRedisKeyStore implements IKeyStore {
       this.needsL1Reconcile = true;
       this.recordFailure(err);
       const fbRes = await this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
-      if (fbRes?.keyId) {
-        this.pendingFailOpenLeaseKeys.add(fbRes.keyId);
+      if (fbRes?.keyId && fbRes.leaseToken) {
+        this.trackFailOpenLease(fbRes.keyId, fbRes.leaseToken);
       }
       return fbRes;
     }
@@ -252,7 +258,9 @@ export class UpstashRedisKeyStore implements IKeyStore {
 
     let l1PreGraduated = false;
     try {
-      const wasFailOpenLease = this.pendingFailOpenLeaseKeys.has(keyId);
+      const wasFailOpenLease =
+        this.failOpenLeaseTokens.has(leaseToken) ||
+        this.pendingFailOpenLeaseKeys.has(keyId);
       if (wasFailOpenLease) {
         l1PreGraduated = await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
         await this.flushPendingExhaustionsToRedis();
@@ -289,6 +297,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
     cooldownMs?: number,
     errorMessage?: string
   ): Promise<void> {
+    const wasFailOpenLease = this.failOpenLeaseTokens.delete(leaseToken);
     let statusCode: number;
     let cooldown: number;
     let errMsg: string;
@@ -317,7 +326,15 @@ export class UpstashRedisKeyStore implements IKeyStore {
     };
 
     if (this.isStorageBreakerOpen()) {
+      const preState = (await this.memoryFallback.getAllStates()).find((s) => s.id === keyId);
+      const wasL1Canary =
+        statusCode === 200 &&
+        preState?.status === 'WARMUP' &&
+        preState.canaryToken === leaseToken;
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
+      if (wasL1Canary) {
+        this.pendingCanaryGraduations.set(keyId, leaseToken);
+      }
       this.queueLeaseRemoval(keyId, leaseToken);
       clearPendingGraduationOnError();
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
@@ -325,7 +342,14 @@ export class UpstashRedisKeyStore implements IKeyStore {
       return;
     }
 
+    let l1CanaryGraduatedOnRelease = false;
     try {
+      if (wasFailOpenLease && statusCode === 200) {
+        l1CanaryGraduatedOnRelease = await this.memoryFallback.acknowledgeHandshake(
+          keyId,
+          leaseToken
+        );
+      }
       const safeStatus =
         typeof statusCode === 'number' && Number.isFinite(statusCode)
           ? Math.trunc(statusCode)
@@ -337,9 +361,18 @@ export class UpstashRedisKeyStore implements IKeyStore {
       await this.evalLua(
         RELEASE_KEY_LUA,
         [`openrouter:key:${keyId}`],
-        [leaseToken, safeStatus, safeCooldown, sliceWellFormedUtf16(errMsg, 200)]
+        [
+          leaseToken,
+          safeStatus,
+          safeCooldown,
+          sliceWellFormedUtf16(errMsg, 200),
+          l1CanaryGraduatedOnRelease ? '1' : '0',
+        ]
       );
       this.recordSuccess();
+      if (l1CanaryGraduatedOnRelease) {
+        this.pendingCanaryGraduations.delete(keyId);
+      }
       const remSet = this.pendingLeaseRemovals.get(keyId);
       if (remSet) {
         remSet.delete(leaseToken);
@@ -350,7 +383,16 @@ export class UpstashRedisKeyStore implements IKeyStore {
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
     } catch (err) {
       this.recordFailure(err);
+      const preState = (await this.memoryFallback.getAllStates()).find((s) => s.id === keyId);
+      const wasL1Canary =
+        l1CanaryGraduatedOnRelease ||
+        (statusCode === 200 &&
+          preState?.status === 'WARMUP' &&
+          preState.canaryToken === leaseToken);
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
+      if (wasL1Canary) {
+        this.pendingCanaryGraduations.set(keyId, leaseToken);
+      }
       this.queueLeaseRemoval(keyId, leaseToken);
       clearPendingGraduationOnError();
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
@@ -367,6 +409,10 @@ export class UpstashRedisKeyStore implements IKeyStore {
     }
 
     try {
+      if (this.pendingSyncKeys !== null) {
+        await this.flushPendingSyncToRedis();
+        await this.reconcileL1StatesToRedis();
+      }
       if (this.pendingLeaseRemovals.has(keyId) || this.pendingFailOpenLeaseKeys.has(keyId)) {
         await this.flushPendingExhaustionsToRedis();
       }
@@ -394,6 +440,10 @@ export class UpstashRedisKeyStore implements IKeyStore {
     }
 
     try {
+      if (this.pendingSyncKeys !== null) {
+        await this.flushPendingSyncToRedis();
+        await this.reconcileL1StatesToRedis();
+      }
       if (
         this.pendingPermanentExhaustions.size > 0 ||
         this.pendingActiveResets.size > 0 ||
@@ -660,6 +710,17 @@ export class UpstashRedisKeyStore implements IKeyStore {
 
     this.inflightSyncFlush = runSync;
     return runSync;
+  }
+
+  private trackFailOpenLease(keyId: string, leaseToken: string): void {
+    this.pendingFailOpenLeaseKeys.add(keyId);
+    if (this.failOpenLeaseTokens.size >= 5000) {
+      const oldest = this.failOpenLeaseTokens.values().next().value;
+      if (oldest !== undefined) {
+        this.failOpenLeaseTokens.delete(oldest);
+      }
+    }
+    this.failOpenLeaseTokens.add(leaseToken);
   }
 
   private queueLeaseRemoval(keyId: string, leaseToken: string): void {

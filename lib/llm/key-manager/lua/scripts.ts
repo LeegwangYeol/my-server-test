@@ -221,6 +221,7 @@ local lease_token = ARGV[1]
 local status = tonumber(ARGV[2]) or 0
 local cooldown_ms = tonumber(ARGV[3]) or 0
 local err_msg = ARGV[4] or ""
+local allow_failopen_grad = ARGV[5] == "1"
 
 local leases_zset = "openrouter:key:" .. key_id .. ":leases"
 
@@ -231,8 +232,8 @@ local now = tonumber(rtime[1]) * 1000 + math.floor(tonumber(rtime[2]) / 1000)
 -- 1. Idempotently remove lease from ZSET
 local removed = redis.call('ZREM', leases_zset, lease_token)
 if removed == 0 then
-    -- Lease already expired or released; do not double-process state unless failure
-    if status == 200 or status == 499 then
+    -- Lease already expired or released; do not double-process state unless failure or fail-open graduation
+    if (status == 200 and not allow_failopen_grad) or status == 499 then
         return "ALREADY_RELEASED"
     end
 end
@@ -244,7 +245,14 @@ local canary_token = data[3] or ""
 
 -- 2. State transitions
 if status == 200 then
-    if current_state == 'WARMUP' and lease_token == canary_token then
+    local can_graduate = (current_state == 'WARMUP' and (lease_token == canary_token or allow_failopen_grad))
+    if not can_graduate and allow_failopen_grad and (current_state == 'RATE_LIMITED' or current_state == 'TRANSIENT_BACKOFF') then
+        local cooldown_until = tonumber(redis.call('HGET', hash, 'cooldown_until')) or 0
+        if now >= cooldown_until then
+            can_graduate = true
+        end
+    end
+    if can_graduate then
         redis.call('HSET', hash, 'state', 'ACTIVE')
         redis.call('HSET', hash, 'consecutive_429s', 0)
         redis.call('HSET', hash, 'consecutive_failures', 0)

@@ -6340,4 +6340,243 @@ describe("Adversarial Reviewer Verification Suite", () => {
       else process.env.ADMIN_TOKEN = prevAdmin;
     }
   });
+
+  it("VULN-90: /v2/ask blocks oversized JSON/form/duplicate/escaped unknown extra fields with HTTP 413, UpstashRedisKeyStore preserves fail-open canary graduation across concurrent reserveKey flushes & direct releaseKey(200), and 192.88.99.0/24 SSRF holds", async () => {
+    const { createApp } = await import("../src/app");
+    const { UpstashRedisKeyStore } = await import(
+      "../lib/llm/key-manager/stores/upstash-redis"
+    );
+    const { RELEASE_KEY_LUA } = await import(
+      "../lib/llm/key-manager/lua/scripts"
+    );
+    const { isBlockedPrivateOrInternalHost, isValidWidgetIconUrl } = await import(
+      "../lib/url-guard"
+    );
+    const widgetStoreMod: any = await import("../lib/widget-store");
+
+    // 1. RFC 7526 deprecated 6to4 relay anycast 192.88.99.0/24 blocked
+    expect(isBlockedPrivateOrInternalHost("192.88.99.1")).toBe(true);
+    expect(isValidWidgetIconUrl("http://192.88.99.1/icon.png")).toBe(false);
+    expect(RELEASE_KEY_LUA).toContain("allow_failopen_grad");
+
+    const origFetch = globalThis.fetch;
+    const prevSupaUrl = process.env.SUPABASE_URL;
+    const prevSupaKey = process.env.SUPABASE_SERVICE_KEY;
+    const prevLlmKey = process.env.LLM_API_KEY;
+    const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+    try {
+      process.env.SUPABASE_URL = "http://mock-supa-v90.local";
+      process.env.SUPABASE_SERVICE_KEY = "mock-key-v90";
+      delete process.env.LLM_API_KEY;
+      delete process.env.OPENROUTER_API_KEYS;
+      widgetStoreMod.invalidateWidgetCache?.();
+
+      let redisOnline = true;
+      const redisDb: Record<
+        string,
+        { state: string; cooldown_until: number; consecutive_429s: number; leases: Set<string> }
+      > = {
+        "k-fo-1": { state: "RATE_LIMITED", cooldown_until: Date.now() - 100, consecutive_429s: 2, leases: new Set() },
+        "k-fo-2": { state: "RATE_LIMITED", cooldown_until: Date.now() - 100, consecutive_429s: 2, leases: new Set() },
+        "k-peer": { state: "ACTIVE", cooldown_until: 0, consecutive_429s: 0, leases: new Set() },
+      };
+
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const u = String(typeof input === "string" ? input : input.url);
+        if (u.startsWith("http://mock-supa-v90.local")) {
+          const parsed = new URL(u);
+          if (parsed.pathname.endsWith("/widget")) {
+            return new Response(
+              JSON.stringify({
+                id: "registered-valid-widget",
+                name: "V90",
+                theme: "noir",
+                description: "",
+                welcome_message: "",
+                system_prompt: null,
+                suggested_questions: [],
+                icon_url: null,
+                chat_bubble_size: null,
+                is_deleted: false,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (parsed.pathname.endsWith("/chat_thread")) {
+            return new Response(JSON.stringify({ id: "tid-v90" }), {
+              status: 201,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response("[]", {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (u.includes("mock-upstash-v90.local")) {
+          if (!redisOnline) return new Response("Unavailable", { status: 503 });
+          if (u.endsWith("/pipeline")) {
+            const cmds = JSON.parse(String(init?.body ?? "[]")) as any[][];
+            const res = cmds.map((c) => {
+              if (c[0] === "ZADD") {
+                const kid = String(c[1]).split(":")[2];
+                for (let idx = 2; idx < c.length; idx += 2) {
+                  redisDb[kid]?.leases.add(String(c[idx + 1]));
+                }
+                return { result: 1 };
+              }
+              if (c[0] === "ZREM") {
+                const kid = String(c[1]).split(":")[2];
+                for (const tok of c.slice(2)) redisDb[kid]?.leases.delete(String(tok));
+                return { result: 1 };
+              }
+              if (c[0] === "ZCARD") {
+                const kid = String(c[1]).split(":")[2];
+                return { result: redisDb[kid]?.leases.size ?? 0 };
+              }
+              return { result: "OK" };
+            });
+            return new Response(JSON.stringify(res), { status: 200 });
+          }
+          if (u.endsWith("/eval")) {
+            const payload = JSON.parse(String(init?.body ?? "[]"));
+            const script = String(payload[0]);
+            if (script.includes("ERR_NO_KEYS_CONFIGURED")) {
+              const tok = `k-peer:${Date.now()}:r`;
+              redisDb["k-peer"].leases.add(tok);
+              return new Response(JSON.stringify({ result: ["k-peer", tok] }), { status: 200 });
+            }
+            if (script.includes("GRADUATED_ACTIVE")) {
+              const kid = String(payload[2]).replace("openrouter:key:", "");
+              const allowFo = payload[4] === "1";
+              const st = redisDb[kid];
+              if (allowFo && st.state === "RATE_LIMITED" && Date.now() >= st.cooldown_until) {
+                st.state = "ACTIVE";
+                st.consecutive_429s = 0;
+                return new Response(JSON.stringify({ result: "GRADUATED_ACTIVE" }), { status: 200 });
+              }
+              return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
+            }
+            if (script.includes("ALREADY_RELEASED")) {
+              const kid = String(payload[2]).replace("openrouter:key:", "");
+              const tok = String(payload[3]);
+              const status = Number(payload[4]);
+              const allowFo = payload[7] === "1";
+              const st = redisDb[kid];
+              st?.leases.delete(tok);
+              if (status === 200 && allowFo && st.state === "RATE_LIMITED" && Date.now() >= st.cooldown_until) {
+                st.state = "ACTIVE";
+                st.consecutive_429s = 0;
+              }
+              return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
+            }
+          }
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      // 2. Concurrent reserveKey() flushing pendingFailOpenLeaseKeys MUST NOT erase in-flight canary graduation provenance
+      const store = new UpstashRedisKeyStore("http://mock-upstash-v90.local", "tok", {
+        timeoutMs: 50,
+      });
+      await store.syncKeys([
+        { id: "k-fo-1", apiKey: "sk-1", tier: 0, weight: 50, maxConcurrency: 5 },
+        { id: "k-fo-2", apiKey: "sk-2", tier: 0, weight: 40, maxConcurrency: 5 },
+        { id: "k-peer", apiKey: "sk-3", tier: 1, weight: 10, maxConcurrency: 5 },
+      ]);
+      await store.releaseKey("k-fo-1", "seed-1", 429, 1000, "rl");
+      await store.releaseKey("k-fo-2", "seed-2", 429, 1000, "rl");
+      (store as any).memoryFallback.records.get("k-fo-1").cooldownUntil = Date.now() - 50;
+      (store as any).memoryFallback.records.get("k-fo-2").cooldownUntil = Date.now() - 50;
+
+      redisOnline = false;
+      const r1 = await store.reserveKey();
+      const r2 = await store.reserveKey(["k-fo-1"]);
+      expect(r1?.keyId).toBe("k-fo-1");
+      expect(r2?.keyId).toBe("k-fo-2");
+
+      // Redis recovers while r1 & r2 are still in-flight; concurrent peer reserveKey flushes pendingFailOpenLeaseKeys
+      redisOnline = true;
+      const rPeer = await store.reserveKey(["k-fo-1", "k-fo-2"]);
+      expect(rPeer?.keyId).toBe("k-peer");
+
+      // r1 graduates via acknowledgeHandshake; r2 graduates via direct releaseKey(..., 200)
+      const grad1 = await store.acknowledgeHandshake(r1!.keyId, r1!.leaseToken);
+      expect(grad1).toBe(true);
+      expect(redisDb["k-fo-1"].state).toBe("ACTIVE");
+      expect(redisDb["k-fo-1"].consecutive_429s).toBe(0);
+      await store.releaseKey(r1!.keyId, r1!.leaseToken, 200);
+
+      await store.releaseKey(r2!.keyId, r2!.leaseToken, 200);
+      expect(redisDb["k-fo-2"].state).toBe("ACTIVE");
+      expect(redisDb["k-fo-2"].consecutive_429s).toBe(0);
+      await store.releaseKey(rPeer!.keyId, rPeer!.leaseToken, 200);
+
+      // 3. Form-urlencoded unknown extra fields (<16KB), duplicate JSON extra fields (>4KB), nested duplicate search/accessToken, & \u0041 escaped unknown view fields return HTTP 413 (while preserving M2/M3 <1MB JSON unknown-field eviction)
+      const app = await createApp(true);
+
+      const resSmallExtra = await app.handle(
+        new Request("http://localhost/v2/ask", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            widgetId: "registered-valid-widget",
+            message: "안녕",
+            clientMeta: "v1.0",
+          }),
+        }),
+      );
+      expect(resSmallExtra.status).toBe(200);
+      await resSmallExtra.text();
+
+      const resDupExtraJson = await app.handle(
+        new Request("http://localhost/v2/ask", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: `{"widgetId":"registered-valid-widget","message":"hi","junk":"${"J".repeat(4200)}","junk":"1"}`,
+        }),
+      );
+      expect(resDupExtraJson.status).toBe(413);
+
+      const resNestedSearch = await app.handle(
+        new Request("http://localhost/v2/ask", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: `{"widgetId":"registered-valid-widget","message":"hi","search":{"k":"${"S".repeat(2500)}","k":"1"}}`,
+        }),
+      );
+      expect(resNestedSearch.status).toBe(413);
+
+      const resEscapedExtraView = await app.handle(
+        new Request("http://localhost/v2/widget/view", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: `{"widgetId":"registered-valid-widget","junk":"${"\\u0041".repeat(600)}"}`,
+        }),
+      );
+      expect(resEscapedExtraView.status).toBe(413);
+
+      const resFormExtra = await app.handle(
+        new Request("http://localhost/v2/ask", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: `widgetId=registered-valid-widget&message=hi&junk=${"F".repeat(3000)}`,
+        }),
+      );
+      expect(resFormExtra.status).toBe(413);
+    } finally {
+      globalThis.fetch = origFetch;
+      widgetStoreMod.invalidateWidgetCache?.();
+      if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSupaUrl;
+      if (prevSupaKey === undefined) delete process.env.SUPABASE_SERVICE_KEY;
+      else process.env.SUPABASE_SERVICE_KEY = prevSupaKey;
+      if (prevLlmKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = prevLlmKey;
+      if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+      else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+    }
+  });
 });

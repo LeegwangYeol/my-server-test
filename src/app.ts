@@ -189,6 +189,7 @@ async function readBoundedBodyText(
  * `{"widgetId":"unreg","widgetId":"reg"}`) cannot bypass 413/403 guards.
  */
 export const RAW_OBJECT_FIELD_SPANS = Symbol.for("tokki.rawObjectFieldSpans");
+export const IS_FORM_URLENCODED_BODY = Symbol.for("tokki.isFormUrlencodedBody");
 
 function inspectRootJsonObject(text: string): {
   rootPropCount: number;
@@ -196,6 +197,7 @@ function inspectRootJsonObject(text: string): {
   structuralWsChars: number;
   maxKnownPrimaryRawChars: number;
   maxKnownAuxRawChars: number;
+  unknownRawChars: number;
   duplicateValues: Map<string, unknown[]>;
   objectFieldSpans: Record<string, number>;
 } {
@@ -207,6 +209,7 @@ function inspectRootJsonObject(text: string): {
   let structuralWsChars = 0;
   let maxKnownPrimaryRawChars = 0;
   let maxKnownAuxRawChars = 0;
+  let unknownRawChars = 0;
   const len = text.length;
   let i = 0;
 
@@ -244,6 +247,7 @@ function inspectRootJsonObject(text: string): {
       structuralWsChars,
       maxKnownPrimaryRawChars: 0,
       maxKnownAuxRawChars: 0,
+      unknownRawChars: 0,
       duplicateValues,
       objectFieldSpans,
     };
@@ -345,6 +349,8 @@ function inspectRootJsonObject(text: string): {
       if (rawValSpan > maxKnownAuxRawChars) {
         maxKnownAuxRawChars = rawValSpan;
       }
+    } else {
+      unknownRawChars += keyEnd - keyStart + valNonWsSpan;
     }
 
     const prevSlice = firstSlice.get(keyName);
@@ -374,6 +380,7 @@ function inspectRootJsonObject(text: string): {
     structuralWsChars,
     maxKnownPrimaryRawChars,
     maxKnownAuxRawChars,
+    unknownRawChars,
     duplicateValues,
     objectFieldSpans,
   };
@@ -824,6 +831,7 @@ export const createApp = async (serverless = false) => {
             structuralWsChars,
             maxKnownPrimaryRawChars,
             maxKnownAuxRawChars,
+            unknownRawChars,
             duplicateValues,
             objectFieldSpans,
           } = inspectRootJsonObject(text);
@@ -839,7 +847,8 @@ export const createApp = async (serverless = false) => {
             protoPayloadChars > protoLimit ||
             structuralWsChars > 2000 ||
             (!askMsgHandlesLimit && maxKnownPrimaryRawChars > primaryRawLimit) ||
-            maxKnownAuxRawChars > auxRawLimit
+            maxKnownAuxRawChars > auxRawLimit ||
+            (reqPath !== "/v2/ask" && unknownRawChars > auxRawLimit)
           ) {
             throw new Error("PAYLOAD_TOO_LARGE");
           }
@@ -983,6 +992,13 @@ export const createApp = async (serverless = false) => {
           } else {
             safeObj[k] = v;
           }
+        }
+        if (isPublicWidgetForm) {
+          Object.defineProperty(safeObj, IS_FORM_URLENCODED_BODY, {
+            value: true,
+            enumerable: false,
+            configurable: true,
+          });
         }
         return safeObj;
       }

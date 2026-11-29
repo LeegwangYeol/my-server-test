@@ -702173,7 +702173,7 @@ function getQueuedMessagesForThreads(threadIds) {
 // lib/url-guard.ts
 var import_net = __toESM(require("net"));
 function isPrivateOrReservedIpv4Octets(a, b, c = 0) {
-  return a === 0 || a === 10 || a === 127 || a === 100 && b >= 64 && b <= 127 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 0 && (c === 0 || c === 2) || a === 192 && b === 168 || a === 198 && (b === 18 || b === 19 || b === 51 && c === 100) || a === 203 && b === 0 && c === 113 || a >= 224;
+  return a === 0 || a === 10 || a === 127 || a === 100 && b >= 64 && b <= 127 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 0 && (c === 0 || c === 2) || a === 192 && b === 88 && c === 99 || a === 192 && b === 168 || a === 198 && (b === 18 || b === 19 || b === 51 && c === 100) || a === 203 && b === 0 && c === 113 || a >= 224;
 }
 function isBlockedPrivateOrInternalHost(rawHost, options) {
   let host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "").replace(/\.+$/, "");
@@ -714544,8 +714544,8 @@ var UpstashRedisKeyStore = class {
     if (this.isStorageBreakerOpen()) {
       this.needsL1Reconcile = true;
       const fbRes = await this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
-      if (fbRes?.keyId) {
-        this.pendingFailOpenLeaseKeys.add(fbRes.keyId);
+      if (fbRes?.keyId && fbRes.leaseToken) {
+        this.trackFailOpenLease(fbRes.keyId, fbRes.leaseToken);
       }
       return fbRes;
     }
@@ -714584,8 +714584,8 @@ var UpstashRedisKeyStore = class {
       this.needsL1Reconcile = true;
       this.recordFailure(err);
       const fbRes = await this.memoryFallback.reserveKey(modelOrExclude, maybeExclude);
-      if (fbRes?.keyId) {
-        this.pendingFailOpenLeaseKeys.add(fbRes.keyId);
+      if (fbRes?.keyId && fbRes.leaseToken) {
+        this.trackFailOpenLease(fbRes.keyId, fbRes.leaseToken);
       }
       return fbRes;
     }
@@ -714604,7 +714604,7 @@ var UpstashRedisKeyStore = class {
     }
     let l1PreGraduated = false;
     try {
-      const wasFailOpenLease = this.pendingFailOpenLeaseKeys.has(keyId);
+      const wasFailOpenLease = this.failOpenLeaseTokens.has(leaseToken) || this.pendingFailOpenLeaseKeys.has(keyId);
       if (wasFailOpenLease) {
         l1PreGraduated = await this.memoryFallback.acknowledgeHandshake(keyId, leaseToken);
         await this.flushPendingExhaustionsToRedis();
@@ -714632,6 +714632,7 @@ var UpstashRedisKeyStore = class {
    * Phase 2: Finalizes lease release on stream end, client abort (499), or error.
    */
   async releaseKey(keyId, leaseToken, outcomeOrStatus, cooldownMs, errorMessage) {
+    const wasFailOpenLease = this.failOpenLeaseTokens.delete(leaseToken);
     let statusCode;
     let cooldown;
     let errMsg;
@@ -714650,22 +714651,43 @@ var UpstashRedisKeyStore = class {
       }
     };
     if (this.isStorageBreakerOpen()) {
+      const preState = (await this.memoryFallback.getAllStates()).find((s) => s.id === keyId);
+      const wasL1Canary = statusCode === 200 && preState?.status === "WARMUP" && preState.canaryToken === leaseToken;
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
+      if (wasL1Canary) {
+        this.pendingCanaryGraduations.set(keyId, leaseToken);
+      }
       this.queueLeaseRemoval(keyId, leaseToken);
       clearPendingGraduationOnError();
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
       this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
       return;
     }
+    let l1CanaryGraduatedOnRelease = false;
     try {
+      if (wasFailOpenLease && statusCode === 200) {
+        l1CanaryGraduatedOnRelease = await this.memoryFallback.acknowledgeHandshake(
+          keyId,
+          leaseToken
+        );
+      }
       const safeStatus = typeof statusCode === "number" && Number.isFinite(statusCode) ? Math.trunc(statusCode) : 0;
       const safeCooldown = typeof cooldown === "number" && Number.isFinite(cooldown) && cooldown >= 0 ? Math.floor(cooldown) : 0;
       await this.evalLua(
         RELEASE_KEY_LUA,
         [`openrouter:key:${keyId}`],
-        [leaseToken, safeStatus, safeCooldown, sliceWellFormedUtf16(errMsg, 200)]
+        [
+          leaseToken,
+          safeStatus,
+          safeCooldown,
+          sliceWellFormedUtf16(errMsg, 200),
+          l1CanaryGraduatedOnRelease ? "1" : "0"
+        ]
       );
       this.recordSuccess();
+      if (l1CanaryGraduatedOnRelease) {
+        this.pendingCanaryGraduations.delete(keyId);
+      }
       const remSet = this.pendingLeaseRemovals.get(keyId);
       if (remSet) {
         remSet.delete(leaseToken);
@@ -714674,7 +714696,12 @@ var UpstashRedisKeyStore = class {
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
     } catch (err) {
       this.recordFailure(err);
+      const preState = (await this.memoryFallback.getAllStates()).find((s) => s.id === keyId);
+      const wasL1Canary = l1CanaryGraduatedOnRelease || statusCode === 200 && preState?.status === "WARMUP" && preState.canaryToken === leaseToken;
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
+      if (wasL1Canary) {
+        this.pendingCanaryGraduations.set(keyId, leaseToken);
+      }
       this.queueLeaseRemoval(keyId, leaseToken);
       clearPendingGraduationOnError();
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
@@ -714689,6 +714716,10 @@ var UpstashRedisKeyStore = class {
       return this.memoryFallback.getActiveLeaseCount(keyId);
     }
     try {
+      if (this.pendingSyncKeys !== null) {
+        await this.flushPendingSyncToRedis();
+        await this.reconcileL1StatesToRedis();
+      }
       if (this.pendingLeaseRemovals.has(keyId) || this.pendingFailOpenLeaseKeys.has(keyId)) {
         await this.flushPendingExhaustionsToRedis();
       }
@@ -714714,6 +714745,10 @@ var UpstashRedisKeyStore = class {
       return this.memoryFallback.getKeyMetrics(keyId);
     }
     try {
+      if (this.pendingSyncKeys !== null) {
+        await this.flushPendingSyncToRedis();
+        await this.reconcileL1StatesToRedis();
+      }
       if (this.pendingPermanentExhaustions.size > 0 || this.pendingActiveResets.size > 0 || this.pendingCooldownReconciliations.has(keyId) || this.pendingLeaseRemovals.has(keyId) || this.pendingFailOpenLeaseKeys.has(keyId) || this.pendingCanaryGraduations.has(keyId)) {
         await this.flushPendingExhaustionsToRedis();
       }
@@ -714945,6 +714980,16 @@ var UpstashRedisKeyStore = class {
     });
     this.inflightSyncFlush = runSync;
     return runSync;
+  }
+  trackFailOpenLease(keyId, leaseToken) {
+    this.pendingFailOpenLeaseKeys.add(keyId);
+    if (this.failOpenLeaseTokens.size >= 5e3) {
+      const oldest = this.failOpenLeaseTokens.values().next().value;
+      if (oldest !== void 0) {
+        this.failOpenLeaseTokens.delete(oldest);
+      }
+    }
+    this.failOpenLeaseTokens.add(leaseToken);
   }
   queueLeaseRemoval(keyId, leaseToken) {
     if (!keyId || !leaseToken) return;
@@ -716521,6 +716566,7 @@ async function deleteWidget(id) {
 // src/endpoints/v2/widget-endpoints.ts
 var import_crypto9 = __toESM(require("crypto"));
 var RAW_OBJECT_FIELD_SPANS = /* @__PURE__ */ Symbol.for("tokki.rawObjectFieldSpans");
+var IS_FORM_URLENCODED_BODY = /* @__PURE__ */ Symbol.for("tokki.isFormUrlencodedBody");
 var MAX_WIDGET_ID_CHARS2 = 100;
 var VIEW_KNOWN_KEYS = /* @__PURE__ */ new Set(["widgetId", "threadId"]);
 var CREATE_THREAD_KNOWN_KEYS = /* @__PURE__ */ new Set(["widgetId"]);
@@ -717018,6 +717064,21 @@ var v2WidgetEndpoints = async (app) => {
               error: `request contains too many fields (${askKeys.length} > 32)`
             };
           }
+          if (body[IS_FORM_URLENCODED_BODY]) {
+            const formExtraErr = checkUnknownFieldsLimit(
+              body,
+              ASK_KNOWN_KEYS,
+              MAX_AUX_CHARS,
+              32
+            );
+            if (formExtraErr) {
+              set.status = 413;
+              return {
+                success: false,
+                error: formExtraErr
+              };
+            }
+          }
           for (const k of askKeys) {
             if (!ASK_KNOWN_KEYS.has(k)) {
               delete body[k];
@@ -717178,6 +717239,11 @@ var v2WidgetEndpoints = async (app) => {
           }
         }
         if (!provider) {
+          if (abortController.signal.aborted) {
+            detachRequestAbort();
+            set.status = 499;
+            return { success: false, error: "Client aborted request." };
+          }
           set.headers["Content-Type"] = "text/event-stream";
           set.headers["Cache-Control"] = "no-cache, no-transform";
           set.headers["Connection"] = "keep-alive";
@@ -719914,6 +719980,7 @@ async function readBoundedBodyText(request, maxBytes) {
   return new TextDecoder("utf-8").decode(bytes);
 }
 var RAW_OBJECT_FIELD_SPANS2 = /* @__PURE__ */ Symbol.for("tokki.rawObjectFieldSpans");
+var IS_FORM_URLENCODED_BODY2 = /* @__PURE__ */ Symbol.for("tokki.isFormUrlencodedBody");
 function inspectRootJsonObject(text) {
   const firstSlice = /* @__PURE__ */ new Map();
   const duplicateValues = /* @__PURE__ */ new Map();
@@ -719923,6 +719990,7 @@ function inspectRootJsonObject(text) {
   let structuralWsChars = 0;
   let maxKnownPrimaryRawChars = 0;
   let maxKnownAuxRawChars = 0;
+  let unknownRawChars = 0;
   const len = text.length;
   let i = 0;
   const skipWs = () => {
@@ -719957,6 +720025,7 @@ function inspectRootJsonObject(text) {
       structuralWsChars,
       maxKnownPrimaryRawChars: 0,
       maxKnownAuxRawChars: 0,
+      unknownRawChars: 0,
       duplicateValues,
       objectFieldSpans
     };
@@ -720039,6 +720108,8 @@ function inspectRootJsonObject(text) {
       if (rawValSpan > maxKnownAuxRawChars) {
         maxKnownAuxRawChars = rawValSpan;
       }
+    } else {
+      unknownRawChars += keyEnd - keyStart + valNonWsSpan;
     }
     const prevSlice = firstSlice.get(keyName);
     if (!prevSlice) {
@@ -720066,6 +720137,7 @@ function inspectRootJsonObject(text) {
     structuralWsChars,
     maxKnownPrimaryRawChars,
     maxKnownAuxRawChars,
+    unknownRawChars,
     duplicateValues,
     objectFieldSpans
   };
@@ -720437,6 +720509,7 @@ var createApp = async (serverless = false) => {
           structuralWsChars,
           maxKnownPrimaryRawChars,
           maxKnownAuxRawChars,
+          unknownRawChars,
           duplicateValues,
           objectFieldSpans
         } = inspectRootJsonObject(text);
@@ -720444,7 +720517,7 @@ var createApp = async (serverless = false) => {
         const primaryRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16e3;
         const auxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 6e3;
         const askMsgHandlesLimit = reqPath === "/v2/ask" && typeof parsed.message === "string" && parsed.message.length > 4e3;
-        if (rootPropCount > maxRootProps || protoPayloadChars > protoLimit || structuralWsChars > 2e3 || !askMsgHandlesLimit && maxKnownPrimaryRawChars > primaryRawLimit || maxKnownAuxRawChars > auxRawLimit) {
+        if (rootPropCount > maxRootProps || protoPayloadChars > protoLimit || structuralWsChars > 2e3 || !askMsgHandlesLimit && maxKnownPrimaryRawChars > primaryRawLimit || maxKnownAuxRawChars > auxRawLimit || reqPath !== "/v2/ask" && unknownRawChars > auxRawLimit) {
           throw new Error("PAYLOAD_TOO_LARGE");
         }
         for (const spanKey of Object.keys(objectFieldSpans)) {
@@ -720560,6 +720633,13 @@ var createApp = async (serverless = false) => {
         } else {
           safeObj[k] = v;
         }
+      }
+      if (isPublicWidgetForm) {
+        Object.defineProperty(safeObj, IS_FORM_URLENCODED_BODY2, {
+          value: true,
+          enumerable: false,
+          configurable: true
+        });
       }
       return safeObj;
     }

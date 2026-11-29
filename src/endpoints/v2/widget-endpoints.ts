@@ -30,6 +30,7 @@ import {
 import { dbFallbackQueue, is429OrQuotaError } from "../../../lib/queue/fallback-queue";
 
 const RAW_OBJECT_FIELD_SPANS = Symbol.for("tokki.rawObjectFieldSpans");
+const IS_FORM_URLENCODED_BODY = Symbol.for("tokki.isFormUrlencodedBody");
 const MAX_WIDGET_ID_CHARS = 100;
 const VIEW_KNOWN_KEYS = new Set(["widgetId", "threadId"]);
 const CREATE_THREAD_KNOWN_KEYS = new Set(["widgetId"]);
@@ -681,6 +682,21 @@ export const v2WidgetEndpoints = async (app: any) => {
               error: `request contains too many fields (${askKeys.length} > 32)`,
             };
           }
+          if ((body as any)[IS_FORM_URLENCODED_BODY]) {
+            const formExtraErr = checkUnknownFieldsLimit(
+              body,
+              ASK_KNOWN_KEYS,
+              MAX_AUX_CHARS,
+              32,
+            );
+            if (formExtraErr) {
+              set.status = 413;
+              return {
+                success: false,
+                error: formExtraErr,
+              };
+            }
+          }
           // Evict unrecognized fields immediately so <1MB padding cannot stay pinned in heap during 60s SSE streams
           for (const k of askKeys) {
             if (!ASK_KNOWN_KEYS.has(k)) {
@@ -909,6 +925,11 @@ export const v2WidgetEndpoints = async (app: any) => {
 
         // Canned reply fallback when no LLM API key is configured
         if (!provider) {
+          if (abortController.signal.aborted) {
+            detachRequestAbort();
+            set.status = 499;
+            return { success: false, error: "Client aborted request." };
+          }
           set.headers["Content-Type"] = "text/event-stream";
           set.headers["Cache-Control"] = "no-cache, no-transform";
           set.headers["Connection"] = "keep-alive";
