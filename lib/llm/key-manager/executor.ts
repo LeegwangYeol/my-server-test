@@ -154,6 +154,7 @@ async function readBoundedErrorBody(
     }
   } finally {
     try {
+      await reader.cancel().catch(() => {});
       reader.releaseLock();
     } catch {
       /* noop */

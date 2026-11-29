@@ -406,6 +406,11 @@ export class OpenAICompatibleProvider implements LLMProvider {
       }
 
       if (resp.ok) {
+        if (signal?.aborted) {
+          cleanupAttempt();
+          void resp.body?.cancel().catch(() => {});
+          throw abortError();
+        }
         return { resp, cleanupAttempt };
       }
       cleanupAttempt();
@@ -648,6 +653,7 @@ async function safeText(resp: Response, maxBytes = 8_192, timeoutMs = 3_000): Pr
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     try {
+      await reader.cancel().catch(() => {});
       reader.releaseLock();
     } catch {
       /* noop */

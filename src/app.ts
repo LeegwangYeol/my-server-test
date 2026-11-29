@@ -102,6 +102,35 @@ function isAuthorizedAdminRequest(normPath: string, request: Request): boolean {
   return !!adminToken && timingSafeMatch(token, adminToken);
 }
 
+async function drainBoundedBodyStream(
+  request: Request,
+  maxBytes: number,
+  errToken = "PAYLOAD_TOO_LARGE",
+): Promise<void> {
+  if (!request.body) return;
+  const reader = request.body.getReader();
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel(errToken).catch(() => {});
+          throw new Error(errToken);
+        }
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* noop */
+    }
+  }
+}
+
 async function readBoundedBodyBytes(
   request: Request,
   maxBytes: number,
@@ -634,6 +663,16 @@ export const createApp = async (serverless = false) => {
           pathname = "/";
         }
         if (normalizePathname(pathname) === "/v2/admin/widgets/upload-icon") {
+          const adminToken = process.env.ADMIN_TOKEN?.trim();
+          const reqToken = (request.headers.get("x-admin-token") || "").trim();
+          if (!adminToken || !timingSafeMatch(reqToken, adminToken)) {
+            await drainBoundedBodyStream(
+              request,
+              MAX_UPLOAD_BODY_SIZE,
+              "PAYLOAD_TOO_LARGE_2MB",
+            );
+            return {};
+          }
           const rawCt =
             request.headers.get("content-type") || "multipart/form-data";
           const bytes = await readBoundedBodyBytes(
@@ -642,11 +681,6 @@ export const createApp = async (serverless = false) => {
             "PAYLOAD_TOO_LARGE_2MB",
           );
           if (bytes.byteLength === 0) return {};
-          const adminToken = process.env.ADMIN_TOKEN?.trim();
-          const reqToken = (request.headers.get("x-admin-token") || "").trim();
-          if (!adminToken || !timingSafeMatch(reqToken, adminToken)) {
-            return {};
-          }
           let fd: FormData;
           try {
             fd = await new Response(bytes as unknown as BodyInit, {
@@ -688,7 +722,7 @@ export const createApp = async (serverless = false) => {
           normMpPath.startsWith("/v2/admin/") &&
           !isAuthorizedAdminRequest(normMpPath, request)
         ) {
-          await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
+          await drainBoundedBodyStream(request, MAX_REQUEST_BODY_SIZE);
           return {};
         }
         const isPublicWidgetMp =
@@ -706,8 +740,6 @@ export const createApp = async (serverless = false) => {
       }
 
       if (mediaType === "application/json" || mediaType.endsWith("+json")) {
-        const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
-        if (!text) return {};
         let reqPath = "/";
         try {
           reqPath = normalizePathname(
@@ -716,18 +748,20 @@ export const createApp = async (serverless = false) => {
         } catch {
           reqPath = "/";
         }
-        const isWidgetPublicRoute =
-          reqPath === "/v2/ask" ||
-          reqPath === "/v2/widget/create-thread" ||
-          reqPath === "/v2/widget/view";
-
-        // Skip expensive JSON parsing on unauthenticated /v2/admin/* requests (after 1MB ceiling check)
+        // Enforce 1MB byte ceiling with zero heap buffering on unauthenticated /v2/admin/* requests
         if (
           reqPath.startsWith("/v2/admin/") &&
           !isAuthorizedAdminRequest(reqPath, request)
         ) {
+          await drainBoundedBodyStream(request, MAX_REQUEST_BODY_SIZE);
           return {};
         }
+        const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
+        if (!text) return {};
+        const isWidgetPublicRoute =
+          reqPath === "/v2/ask" ||
+          reqPath === "/v2/widget/create-thread" ||
+          reqPath === "/v2/widget/view";
 
         // Enforce raw wire size bounds on /v2/widget/view & /v2/widget/create-thread
         // BEFORE JSON.parse to block \uXXXX 6x escape-amplification & malformed JSON bombs
@@ -860,7 +894,7 @@ export const createApp = async (serverless = false) => {
           reqPlainPath.startsWith("/v2/admin/") &&
           !isAuthorizedAdminRequest(reqPlainPath, request)
         ) {
-          await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
+          await drainBoundedBodyStream(request, MAX_REQUEST_BODY_SIZE);
           return {};
         }
         const isPublicWidgetPlain =
@@ -876,7 +910,6 @@ export const createApp = async (serverless = false) => {
       }
 
       if (mediaType === "application/x-www-form-urlencoded") {
-        const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
         let reqFormPath = "/";
         try {
           reqFormPath = normalizePathname(
@@ -889,8 +922,10 @@ export const createApp = async (serverless = false) => {
           reqFormPath.startsWith("/v2/admin/") &&
           !isAuthorizedAdminRequest(reqFormPath, request)
         ) {
+          await drainBoundedBodyStream(request, MAX_REQUEST_BODY_SIZE);
           return {};
         }
+        const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
         const isPublicWidgetForm =
           reqFormPath === "/v2/ask" ||
           reqFormPath === "/v2/widget/create-thread" ||
@@ -965,7 +1000,7 @@ export const createApp = async (serverless = false) => {
           reqOtherPath.startsWith("/v2/admin/") &&
           !isAuthorizedAdminRequest(reqOtherPath, request)
         ) {
-          await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
+          await drainBoundedBodyStream(request, MAX_REQUEST_BODY_SIZE);
           return {};
         }
         const isPublicWidgetOther =

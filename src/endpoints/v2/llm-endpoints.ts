@@ -1,8 +1,11 @@
 import { t } from "elysia";
-import net from "net";
 import type { ChatContentPart, ChatMessage } from "../../../lib/llm";
 import { createRotatingOrConfiguredProvider } from "../../../lib/llm/factory";
-import { sliceWellFormedUtf16, toWellFormedUtf16 } from "../../../lib/url-guard";
+import {
+  isBlockedPrivateOrInternalHost,
+  sliceWellFormedUtf16,
+  toWellFormedUtf16,
+} from "../../../lib/url-guard";
 import { redactUpstreamLlmError, timingSafeMatch } from "./widget-endpoints";
 
 const toWellFormedString = toWellFormedUtf16;
@@ -15,102 +18,8 @@ const MAX_REMOTE_IMAGE_BYTES = 6 * 1024 * 1024; // 6MB per remote image
 const MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024; // 12MB aggregate cap across all images
 const MAX_DATA_URI_CHARS = 950_000; // Fits safely inside 1MB JSON body guard
 
-const BLOCKED_EXACT_HOSTS = new Set([
-  "localhost",
-  "metadata",
-  "metadata.google.internal",
-  "instance-data",
-  "lvh.me",
-  "localtest.me",
-  "vcap.me",
-  "traefik.me",
-  "localho.st",
-  "lacolhost.com",
-  "nip.io",
-  "sslip.io",
-  "xip.io",
-  "rbndr.us",
-  "1u.ms",
-]);
-
-const BLOCKED_HOST_SUFFIXES = [
-  ".localhost",
-  ".local",
-  ".localdomain",
-  ".internal",
-  ".corp",
-  ".lan",
-  ".home",
-  ".home.arpa",
-  ".intranet",
-  ".private",
-  ".svc",
-  ".cluster.local",
-  ".compute.internal",
-  ".ec2.internal",
-  ".internal.cloudapp.net",
-  ".nip.io",
-  ".sslip.io",
-  ".xip.io",
-  ".lvh.me",
-  ".localtest.me",
-  ".vcap.me",
-  ".traefik.me",
-  ".localho.st",
-  ".lacolhost.com",
-  ".rbndr.us",
-  ".1u.ms",
-  ".onion",
-  ".alt",
-  ".invalid",
-  ".in-addr.arpa",
-  ".ip6.arpa",
-];
-
-function isPrivateOrReservedIpv4(ip: string): boolean {
-  const parts = ip.split(".").map((x) => Number(x));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b, c] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true; // Cloud metadata / link-local
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
-  if (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) return true;
-  if (a === 203 && b === 0 && c === 113) return true;
-  if (a >= 224) return true; // Multicast & reserved
-  return false;
-}
-
 export function isBlockedRemoteImageHost(rawHost: string): boolean {
-  const strippedBrackets = rawHost
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "")
-    .replace(/%(?:25)?[^/]+$/, "");
-  // Strip trailing DNS root dots so `localhost.` or `metadata.google.internal.` cannot bypass SSRF guards
-  const host = strippedBrackets.replace(/\.+$/, "");
-  if (!host || host.includes("..")) return true;
-  if (!host.includes(".") && !host.includes(":")) return true;
-  if (BLOCKED_EXACT_HOSTS.has(host)) return true;
-  if (BLOCKED_HOST_SUFFIXES.some((sfx) => host.endsWith(sfx))) {
-    return true;
-  }
-  // Block shorthand/hex/octal numeric hostnames (single or dotted)
-  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(host)) {
-    return net.isIPv4(host) ? isPrivateOrReservedIpv4(host) : true;
-  }
-  if (/^[0-9.]+$/.test(host)) {
-    return net.isIPv4(host) ? isPrivateOrReservedIpv4(host) : true;
-  }
-  if (host.includes(":") || net.isIPv6(host)) {
-    // Reject all IPv6 literals for remote image fetches
-    return true;
-  }
-  return false;
+  return isBlockedPrivateOrInternalHost(rawHost, { blockAllIpv6: true });
 }
 
 function sniffImageMime(bytes: Uint8Array): string | null {

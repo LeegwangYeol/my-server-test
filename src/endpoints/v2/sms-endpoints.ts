@@ -128,8 +128,29 @@ export const v2SmsEndpoints = async (app: any) => {
             };
           }
           if (!result.ok) {
-            const detailStatus = (result.detail as { status?: number } | undefined)?.status;
+            const detailObj =
+              result.detail && typeof result.detail === "object"
+                ? (result.detail as Record<string, any>)
+                : undefined;
+            const detailStatus = detailObj?.status;
             set.status = detailStatus === 504 ? 504 : 502;
+            const safeError =
+              typeof detailObj?.error === "string"
+                ? redactUpstreamLlmError(detailObj.error)
+                : undefined;
+            const safeDetail = detailObj
+              ? {
+                  ...detailObj,
+                  ...(safeError !== undefined ? { error: safeError } : {}),
+                  ...(detailObj.raw !== undefined ? { raw: undefined } : {}),
+                }
+              : result.detail;
+            return {
+              success: false,
+              ...result,
+              ...(safeError !== undefined ? { error: safeError } : {}),
+              detail: safeDetail,
+            };
           }
           return { success: result.ok, ...result };
         } catch (err) {

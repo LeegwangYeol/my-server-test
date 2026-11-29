@@ -10217,7 +10217,7 @@ var require_dist2 = __commonJS({
     };
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.Agent = void 0;
-    var net3 = __importStar2(require("net"));
+    var net2 = __importStar2(require("net"));
     var http = __importStar2(require("http"));
     var https_1 = require("https");
     __exportStar2(require_helpers(), exports2);
@@ -10257,7 +10257,7 @@ var require_dist2 = __commonJS({
         if (!this.sockets[name]) {
           this.sockets[name] = [];
         }
-        const fakeSocket = new net3.Socket({ writable: false });
+        const fakeSocket = new net2.Socket({ writable: false });
         this.sockets[name].push(fakeSocket);
         this.totalSocketCount++;
         return fakeSocket;
@@ -10469,7 +10469,7 @@ var require_dist3 = __commonJS({
     };
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.HttpsProxyAgent = void 0;
-    var net3 = __importStar2(require("net"));
+    var net2 = __importStar2(require("net"));
     var tls = __importStar2(require("tls"));
     var assert_1 = __importDefault2(require("assert"));
     var debug_1 = __importDefault2(require_src());
@@ -10478,7 +10478,7 @@ var require_dist3 = __commonJS({
     var parse_proxy_response_1 = require_parse_proxy_response();
     var debug2 = (0, debug_1.default)("https-proxy-agent");
     var setServernameFromNonIpHost = (options) => {
-      if (options.servername === void 0 && options.host && !net3.isIP(options.host)) {
+      if (options.servername === void 0 && options.host && !net2.isIP(options.host)) {
         return {
           ...options,
           servername: options.host
@@ -10518,10 +10518,10 @@ var require_dist3 = __commonJS({
           socket = tls.connect(setServernameFromNonIpHost(this.connectOpts));
         } else {
           debug2("Creating `net.Socket`: %o", this.connectOpts);
-          socket = net3.connect(this.connectOpts);
+          socket = net2.connect(this.connectOpts);
         }
         const headers = typeof this.proxyHeaders === "function" ? this.proxyHeaders() : { ...this.proxyHeaders };
-        const host = net3.isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
+        const host = net2.isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
         let payload = `CONNECT ${host}:${opts.port} HTTP/1.1\r
 `;
         if (proxy.username || proxy.password) {
@@ -10554,7 +10554,7 @@ var require_dist3 = __commonJS({
           return socket;
         }
         socket.destroy();
-        const fakeSocket = new net3.Socket({ writable: false });
+        const fakeSocket = new net2.Socket({ writable: false });
         fakeSocket.readable = true;
         req.once("socket", (s) => {
           debug2("Replaying proxy buffer for failed request");
@@ -673827,7 +673827,7 @@ var require_fetch2 = __commonJS({
     var { PassThrough } = require("stream");
     var Cookies = require_cookies();
     var packageData = require_package4();
-    var net3 = require("net");
+    var net2 = require("net");
     var errors = require_errors2();
     var MAX_REDIRECTS = 5;
     module2.exports = function(url, options) {
@@ -673927,7 +673927,7 @@ var require_fetch2 = __commonJS({
       if (options.tls) {
         Object.assign(reqOptions, options.tls);
       }
-      if (parsed.protocol === "https:" && parsed.hostname && parsed.hostname !== reqOptions.host && !net3.isIP(parsed.hostname) && !reqOptions.servername) {
+      if (parsed.protocol === "https:" && parsed.hostname && parsed.hostname !== reqOptions.host && !net2.isIP(parsed.hostname) && !reqOptions.servername) {
         reqOptions.servername = parsed.hostname;
       }
       try {
@@ -674063,7 +674063,7 @@ var require_shared = __commonJS({
     var nmfetch = require_fetch2();
     var errors = require_errors2();
     var dns = require("dns");
-    var net3 = require("net");
+    var net2 = require("net");
     var os = require("os");
     var DNS_TTL = 5 * 60 * 1e3;
     var CACHE_CLEANUP_INTERVAL = 30 * 1e3;
@@ -674131,7 +674131,7 @@ var require_shared = __commonJS({
       if (!options.host && options.servername) {
         options.host = options.servername;
       }
-      if (!options.host || net3.isIP(options.host)) {
+      if (!options.host || net2.isIP(options.host)) {
         const value = {
           addresses: [options.host],
           servername: options.servername || false
@@ -680044,7 +680044,7 @@ var require_dkim = __commonJS({
 var require_http_proxy_client = __commonJS({
   "node_modules/nodemailer/lib/smtp-connection/http-proxy-client.js"(exports2, module2) {
     "use strict";
-    var net3 = require("net");
+    var net2 = require("net");
     var tls = require("tls");
     var urllib = require("url");
     var errors = require_errors2();
@@ -680059,7 +680059,7 @@ var require_http_proxy_client = __commonJS({
         options.rejectUnauthorized = false;
         connect = tls.connect.bind(tls);
       } else {
-        connect = net3.connect.bind(net3);
+        connect = net2.connect.bind(net2);
       }
       let socket;
       let finished = false;
@@ -680417,7 +680417,7 @@ var require_mailer = __commonJS({
     var urllib = require("url");
     var packageData = require_package4();
     var MailMessage = require_mail_message();
-    var net3 = require("net");
+    var net2 = require("net");
     var dns = require("dns");
     var crypto12 = require("crypto");
     var Mail = class extends EventEmitter {
@@ -680730,7 +680730,7 @@ var require_mailer = __commonJS({
                   });
                 });
               };
-              if (net3.isIP(proxy.hostname)) {
+              if (net2.isIP(proxy.hostname)) {
                 return connect(proxy.hostname);
               }
               return dns.resolve(proxy.hostname, (err2, address) => {
@@ -680886,7 +680886,7 @@ var require_smtp_connection = __commonJS({
     "use strict";
     var packageInfo = require_package4();
     var { EventEmitter } = require("events");
-    var net3 = require("net");
+    var net2 = require("net");
     var tls = require("tls");
     var os = require("os");
     var crypto12 = require("crypto");
@@ -680916,7 +680916,7 @@ var require_smtp_connection = __commonJS({
         this.alreadySecured = !!this.options.secured;
         this.port = Number(this.options.port) || (this.secureConnection ? 465 : 587);
         this.host = this.options.host || "localhost";
-        this.servername = this.options.servername ? this.options.servername : !net3.isIP(this.host) ? this.host : false;
+        this.servername = this.options.servername ? this.options.servername : !net2.isIP(this.host) ? this.host : false;
         this.allowInternalNetworkInterfaces = this.options.allowInternalNetworkInterfaces || false;
         if (typeof this.options.secure === "undefined" && this.port === 465) {
           this.secureConnection = true;
@@ -681075,7 +681075,7 @@ var require_smtp_connection = __commonJS({
       _connectToHost(opts, secure) {
         this._connectionAttemptId++;
         const currentAttemptId = this._connectionAttemptId;
-        const connectFn = secure ? tls.connect : net3.connect;
+        const connectFn = secure ? tls.connect : net2.connect;
         try {
           this._socket = connectFn(opts, () => {
             if (this._connectionAttemptId !== currentAttemptId) {
@@ -712568,6 +712568,12 @@ var OpenAICompatibleProvider = class {
         continue;
       }
       if (resp.ok) {
+        if (signal?.aborted) {
+          cleanupAttempt();
+          void resp.body?.cancel().catch(() => {
+          });
+          throw abortError();
+        }
         return { resp, cleanupAttempt };
       }
       cleanupAttempt();
@@ -712761,6 +712767,8 @@ async function safeText(resp, maxBytes = 8192, timeoutMs = 3e3) {
   } finally {
     if (timer !== void 0) clearTimeout(timer);
     try {
+      await reader.cancel().catch(() => {
+      });
       reader.releaseLock();
     } catch {
     }
@@ -713023,6 +713031,8 @@ async function readBoundedErrorBody(response, maxBytes, attemptSignal) {
     }
   } finally {
     try {
+      await reader.cancel().catch(() => {
+      });
       reader.releaseLock();
     } catch {
     }
@@ -714056,6 +714066,8 @@ var RotatingLLMProvider = class {
         clientSignal.removeEventListener("abort", onAbort);
       }
       try {
+        await reader.cancel().catch(() => {
+        });
         reader.releaseLock();
       } catch {
       }
@@ -714290,6 +714302,7 @@ local lease_token = ARGV[1]
 local status = tonumber(ARGV[2]) or 0
 local cooldown_ms = tonumber(ARGV[3]) or 0
 local err_msg = ARGV[4] or ""
+local allow_failopen_grad = ARGV[5] == "1"
 
 local leases_zset = "openrouter:key:" .. key_id .. ":leases"
 
@@ -714300,8 +714313,8 @@ local now = tonumber(rtime[1]) * 1000 + math.floor(tonumber(rtime[2]) / 1000)
 -- 1. Idempotently remove lease from ZSET
 local removed = redis.call('ZREM', leases_zset, lease_token)
 if removed == 0 then
-    -- Lease already expired or released; do not double-process state unless failure
-    if status == 200 or status == 499 then
+    -- Lease already expired or released; do not double-process state unless failure or fail-open graduation
+    if (status == 200 and not allow_failopen_grad) or status == 499 then
         return "ALREADY_RELEASED"
     end
 end
@@ -714313,7 +714326,14 @@ local canary_token = data[3] or ""
 
 -- 2. State transitions
 if status == 200 then
-    if current_state == 'WARMUP' and lease_token == canary_token then
+    local can_graduate = (current_state == 'WARMUP' and (lease_token == canary_token or allow_failopen_grad))
+    if not can_graduate and allow_failopen_grad and (current_state == 'RATE_LIMITED' or current_state == 'TRANSIENT_BACKOFF') then
+        local cooldown_until = tonumber(redis.call('HGET', hash, 'cooldown_until')) or 0
+        if now >= cooldown_until then
+            can_graduate = true
+        end
+    end
+    if can_graduate then
         redis.call('HSET', hash, 'state', 'ACTIVE')
         redis.call('HSET', hash, 'consecutive_429s', 0)
         redis.call('HSET', hash, 'consecutive_failures', 0)
@@ -714452,6 +714472,12 @@ var UpstashRedisKeyStore = class {
      * reconciled in the single `flushPendingExhaustionsToRedis` pipeline upon recovery.
      */
     this.pendingFailOpenLeaseKeys = /* @__PURE__ */ new Set();
+    /**
+     * Exact lease tokens issued by `memoryFallback.reserveKey` during a fail-open
+     * window, retained across concurrent `flushPendingExhaustionsToRedis` runs until
+     * `releaseKey` completes so in-flight canary handshakes never lose graduation provenance.
+     */
+    this.failOpenLeaseTokens = /* @__PURE__ */ new Set();
     /**
      * Lease tokens released in L1 while Redis was unreachable or breaker-open,
      * flushed as atomic `ZREM` commands upon recovery so Redis never retains ghost
@@ -716544,8 +716570,11 @@ function timingSafeMatch(a, b) {
 }
 function redactUpstreamLlmError(raw, maxChars = 300) {
   const str = toWellFormedUtf16(typeof raw === "string" ? raw : String(raw ?? ""));
-  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(
-    /(\b(?:x-api-key|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
+  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(
+    /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    "[REDACTED]"
+  ).replace(
+    /(\b(?:x-api-key|apikey|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
     "$1[REDACTED]"
   ).replace(/(\bhttps?:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2").replace(
     /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
@@ -717557,7 +717586,7 @@ var v2WidgetEndpoints = async (app) => {
             set.status = 500;
             return {
               success: false,
-              error: `read history failed: ${histErr.message}`
+              error: `read history failed: ${redactUpstreamLlmError(histErr.message)}`
             };
           }
           const appliedSet = new Set(
@@ -717579,7 +717608,11 @@ var v2WidgetEndpoints = async (app) => {
               { sql: m.content }
             );
             if (execErr) {
-              results.push({ name: m.name, ok: false, error: execErr.message });
+              results.push({
+                name: m.name,
+                ok: false,
+                error: redactUpstreamLlmError(execErr.message)
+              });
               break;
             }
             const { error: trackErr } = await supabaseClient.from("_migration_history").upsert({ name: m.name }, { onConflict: "name" });
@@ -717587,7 +717620,7 @@ var v2WidgetEndpoints = async (app) => {
               results.push({
                 name: m.name,
                 ok: false,
-                error: `applied but history insert failed: ${trackErr.message}`
+                error: `applied but history insert failed: ${redactUpstreamLlmError(trackErr.message)}`
               });
               break;
             }
@@ -717608,7 +717641,9 @@ var v2WidgetEndpoints = async (app) => {
           set.status = 500;
           return {
             success: false,
-            error: err instanceof Error ? err.message : String(err)
+            error: redactUpstreamLlmError(
+              err instanceof Error ? err.message : String(err)
+            )
           };
         }
       },
@@ -717687,9 +717722,15 @@ var v2WidgetEndpoints = async (app) => {
             upsert: false
           });
           if (error) {
-            console.error("[upload-icon] failed:", error.message);
+            console.error(
+              "[upload-icon] failed:",
+              redactUpstreamLlmError(error.message)
+            );
             set.status = 502;
-            return { success: false, error: error.message };
+            return {
+              success: false,
+              error: redactUpstreamLlmError(error.message)
+            };
           }
           const { data } = supabaseClient.storage.from("widget-icons").getPublicUrl(path2);
           return { success: true, icon_url: data.publicUrl, path: path2 };
@@ -717697,7 +717738,9 @@ var v2WidgetEndpoints = async (app) => {
           set.status = 500;
           return {
             success: false,
-            error: err instanceof Error ? err.message : String(err)
+            error: redactUpstreamLlmError(
+              err instanceof Error ? err.message : String(err)
+            )
           };
         }
       },
@@ -718787,8 +718830,21 @@ var v2SmsEndpoints = async (app) => {
             };
           }
           if (!result.ok) {
-            const detailStatus = result.detail?.status;
+            const detailObj = result.detail && typeof result.detail === "object" ? result.detail : void 0;
+            const detailStatus = detailObj?.status;
             set.status = detailStatus === 504 ? 504 : 502;
+            const safeError = typeof detailObj?.error === "string" ? redactUpstreamLlmError(detailObj.error) : void 0;
+            const safeDetail = detailObj ? {
+              ...detailObj,
+              ...safeError !== void 0 ? { error: safeError } : {},
+              ...detailObj.raw !== void 0 ? { raw: void 0 } : {}
+            } : result.detail;
+            return {
+              success: false,
+              ...result,
+              ...safeError !== void 0 ? { error: safeError } : {},
+              detail: safeDetail
+            };
           }
           return { success: result.ok, ...result };
         } catch (err) {
@@ -718816,7 +718872,6 @@ var v2SmsEndpoints = async (app) => {
 };
 
 // src/endpoints/v2/llm-endpoints.ts
-var import_net2 = __toESM(require("net"));
 var toWellFormedString = toWellFormedUtf16;
 var MAX_SYSTEM_CHARS = 2e4;
 var MAX_PROMPT_CHARS = 3e4;
@@ -718825,92 +718880,8 @@ var MAX_IMAGES = 5;
 var MAX_REMOTE_IMAGE_BYTES = 6 * 1024 * 1024;
 var MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
 var MAX_DATA_URI_CHARS = 95e4;
-var BLOCKED_EXACT_HOSTS = /* @__PURE__ */ new Set([
-  "localhost",
-  "metadata",
-  "metadata.google.internal",
-  "instance-data",
-  "lvh.me",
-  "localtest.me",
-  "vcap.me",
-  "traefik.me",
-  "localho.st",
-  "lacolhost.com",
-  "nip.io",
-  "sslip.io",
-  "xip.io",
-  "rbndr.us",
-  "1u.ms"
-]);
-var BLOCKED_HOST_SUFFIXES = [
-  ".localhost",
-  ".local",
-  ".localdomain",
-  ".internal",
-  ".corp",
-  ".lan",
-  ".home",
-  ".home.arpa",
-  ".intranet",
-  ".private",
-  ".svc",
-  ".cluster.local",
-  ".compute.internal",
-  ".ec2.internal",
-  ".internal.cloudapp.net",
-  ".nip.io",
-  ".sslip.io",
-  ".xip.io",
-  ".lvh.me",
-  ".localtest.me",
-  ".vcap.me",
-  ".traefik.me",
-  ".localho.st",
-  ".lacolhost.com",
-  ".rbndr.us",
-  ".1u.ms",
-  ".onion",
-  ".alt",
-  ".invalid",
-  ".in-addr.arpa",
-  ".ip6.arpa"
-];
-function isPrivateOrReservedIpv4(ip) {
-  const parts = ip.split(".").map((x) => Number(x));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b, c] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
-  if (a === 198 && (b === 18 || b === 19 || b === 51 && c === 100)) return true;
-  if (a === 203 && b === 0 && c === 113) return true;
-  if (a >= 224) return true;
-  return false;
-}
 function isBlockedRemoteImageHost(rawHost) {
-  const strippedBrackets = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "");
-  const host = strippedBrackets.replace(/\.+$/, "");
-  if (!host || host.includes("..")) return true;
-  if (!host.includes(".") && !host.includes(":")) return true;
-  if (BLOCKED_EXACT_HOSTS.has(host)) return true;
-  if (BLOCKED_HOST_SUFFIXES.some((sfx) => host.endsWith(sfx))) {
-    return true;
-  }
-  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(host)) {
-    return import_net2.default.isIPv4(host) ? isPrivateOrReservedIpv4(host) : true;
-  }
-  if (/^[0-9.]+$/.test(host)) {
-    return import_net2.default.isIPv4(host) ? isPrivateOrReservedIpv4(host) : true;
-  }
-  if (host.includes(":") || import_net2.default.isIPv6(host)) {
-    return true;
-  }
-  return false;
+  return isBlockedPrivateOrInternalHost(rawHost, { blockAllIpv6: true });
 }
 function sniffImageMime(bytes) {
   if (bytes.byteLength < 12) return null;
@@ -719878,6 +719849,30 @@ function isAuthorizedAdminRequest(normPath, request) {
   const adminToken = process.env.ADMIN_TOKEN?.trim();
   return !!adminToken && timingSafeMatch(token, adminToken);
 }
+async function drainBoundedBodyStream(request, maxBytes, errToken = "PAYLOAD_TOO_LARGE") {
+  if (!request.body) return;
+  const reader = request.body.getReader();
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel(errToken).catch(() => {
+          });
+          throw new Error(errToken);
+        }
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+    }
+  }
+}
 async function readBoundedBodyBytes(request, maxBytes, errToken = "PAYLOAD_TOO_LARGE") {
   if (!request.body) return new Uint8Array(0);
   const reader = request.body.getReader();
@@ -720308,6 +720303,16 @@ var createApp = async (serverless = false) => {
         pathname = "/";
       }
       if (normalizePathname(pathname) === "/v2/admin/widgets/upload-icon") {
+        const adminToken = process.env.ADMIN_TOKEN?.trim();
+        const reqToken = (request.headers.get("x-admin-token") || "").trim();
+        if (!adminToken || !timingSafeMatch(reqToken, adminToken)) {
+          await drainBoundedBodyStream(
+            request,
+            MAX_UPLOAD_BODY_SIZE,
+            "PAYLOAD_TOO_LARGE_2MB"
+          );
+          return {};
+        }
         const rawCt = request.headers.get("content-type") || "multipart/form-data";
         const bytes = await readBoundedBodyBytes(
           request,
@@ -720315,11 +720320,6 @@ var createApp = async (serverless = false) => {
           "PAYLOAD_TOO_LARGE_2MB"
         );
         if (bytes.byteLength === 0) return {};
-        const adminToken = process.env.ADMIN_TOKEN?.trim();
-        const reqToken = (request.headers.get("x-admin-token") || "").trim();
-        if (!adminToken || !timingSafeMatch(reqToken, adminToken)) {
-          return {};
-        }
         let fd;
         try {
           fd = await new Response(bytes, {
@@ -720353,7 +720353,7 @@ var createApp = async (serverless = false) => {
       }
       const normMpPath = normalizePathname(pathname);
       if (normMpPath.startsWith("/v2/admin/") && !isAuthorizedAdminRequest(normMpPath, request)) {
-        await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
+        await drainBoundedBodyStream(request, MAX_REQUEST_BODY_SIZE);
         return {};
       }
       const isPublicWidgetMp = normMpPath === "/v2/ask" || normMpPath === "/v2/widget/create-thread" || normMpPath === "/v2/widget/view";
@@ -720367,8 +720367,6 @@ var createApp = async (serverless = false) => {
       return {};
     }
     if (mediaType === "application/json" || mediaType.endsWith("+json")) {
-      const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
-      if (!text) return {};
       let reqPath = "/";
       try {
         reqPath = normalizePathname(
@@ -720377,10 +720375,13 @@ var createApp = async (serverless = false) => {
       } catch {
         reqPath = "/";
       }
-      const isWidgetPublicRoute = reqPath === "/v2/ask" || reqPath === "/v2/widget/create-thread" || reqPath === "/v2/widget/view";
       if (reqPath.startsWith("/v2/admin/") && !isAuthorizedAdminRequest(reqPath, request)) {
+        await drainBoundedBodyStream(request, MAX_REQUEST_BODY_SIZE);
         return {};
       }
+      const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
+      if (!text) return {};
+      const isWidgetPublicRoute = reqPath === "/v2/ask" || reqPath === "/v2/widget/create-thread" || reqPath === "/v2/widget/view";
       if (reqPath === "/v2/widget/view" && text.length > 4e3) {
         throw new Error("PAYLOAD_TOO_LARGE");
       }
@@ -720489,7 +720490,7 @@ var createApp = async (serverless = false) => {
         reqPlainPath = "/";
       }
       if (reqPlainPath.startsWith("/v2/admin/") && !isAuthorizedAdminRequest(reqPlainPath, request)) {
-        await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
+        await drainBoundedBodyStream(request, MAX_REQUEST_BODY_SIZE);
         return {};
       }
       const isPublicWidgetPlain = reqPlainPath === "/v2/ask" || reqPlainPath === "/v2/widget/create-thread" || reqPlainPath === "/v2/widget/view";
@@ -720501,7 +720502,6 @@ var createApp = async (serverless = false) => {
       return text;
     }
     if (mediaType === "application/x-www-form-urlencoded") {
-      const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
       let reqFormPath = "/";
       try {
         reqFormPath = normalizePathname(
@@ -720511,8 +720511,10 @@ var createApp = async (serverless = false) => {
         reqFormPath = "/";
       }
       if (reqFormPath.startsWith("/v2/admin/") && !isAuthorizedAdminRequest(reqFormPath, request)) {
+        await drainBoundedBodyStream(request, MAX_REQUEST_BODY_SIZE);
         return {};
       }
+      const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
       const isPublicWidgetForm = reqFormPath === "/v2/ask" || reqFormPath === "/v2/widget/create-thread" || reqFormPath === "/v2/widget/view";
       const maxFormPairs = isPublicWidgetForm ? reqFormPath === "/v2/ask" ? 32 : 12 : 256;
       if (isPublicWidgetForm) {
@@ -720571,7 +720573,7 @@ var createApp = async (serverless = false) => {
         reqOtherPath = "/";
       }
       if (reqOtherPath.startsWith("/v2/admin/") && !isAuthorizedAdminRequest(reqOtherPath, request)) {
-        await readBoundedBodyBytes(request, MAX_REQUEST_BODY_SIZE);
+        await drainBoundedBodyStream(request, MAX_REQUEST_BODY_SIZE);
         return {};
       }
       const isPublicWidgetOther = reqOtherPath === "/v2/ask" || reqOtherPath === "/v2/widget/create-thread" || reqOtherPath === "/v2/widget/view";

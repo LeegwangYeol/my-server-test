@@ -429,4 +429,166 @@ describe("Sequential 28 Endpoints Full Verification Suite", () => {
       expect(data.ts).toBeDefined();
     });
   });
+
+  // ==========================================
+  // Section 6: 2026-11-30 Daily Diagnostics Regressions
+  // ==========================================
+  describe("Category 6: 2026-11-30 Daily Diagnostics Auto-Remediation Guards", () => {
+    it("drains unauthenticated /v2/admin/* chunked bodies without buffering while enforcing 1MB/2MB 413 limits", async () => {
+      // <= 1MB chunked JSON without token -> 401
+      const smallStream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('{"prompt":"hello"}'));
+          c.close();
+        },
+      });
+      const r401 = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: smallStream,
+          // @ts-ignore
+          duplex: "half",
+        }),
+      );
+      expect(r401.status).toBe(401);
+
+      // > 1MB chunked x-www-form-urlencoded without token -> 413
+      const chunk512k = new Uint8Array(512 * 1024).fill(0x61);
+      let n = 0;
+      const hugeFormStream = new ReadableStream<Uint8Array>({
+        pull(c) {
+          if (n < 3) {
+            n++;
+            c.enqueue(chunk512k);
+          } else {
+            c.close();
+          }
+        },
+      });
+      const r413 = await app.handle(
+        new Request("http://localhost/v2/admin/widgets/upsert", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: hugeFormStream,
+          // @ts-ignore
+          duplex: "half",
+        }),
+      );
+      expect(r413.status).toBe(413);
+    });
+
+    it("redacts Pushbullet tokens, Supabase sb_secret/JWT keys, and strips raw upstream payloads on /v2/admin/sms/send 502 errors", async () => {
+      const { redactUpstreamLlmError } = await import(
+        "../src/endpoints/v2/widget-endpoints"
+      );
+      const sampleJwt =
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJvbGUiOiJzZXJ2aWNlX3JvbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+      const scrubbed = redactUpstreamLlmError(
+        `Auth failed: pb=o.PushbulletSecretToken123456 supa=sb_secret_abcdef1234567890abcdef jwt=${sampleJwt} apikey: mySuperSecretApiKey999`,
+      );
+      expect(scrubbed).not.toContain("o.PushbulletSecretToken123456");
+      expect(scrubbed).not.toContain("sb_secret_abcdef1234567890abcdef");
+      expect(scrubbed).not.toContain("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c");
+      expect(scrubbed).not.toContain("mySuperSecretApiKey999");
+      expect(scrubbed).toContain("[REDACTED]");
+
+      const origFetch = globalThis.fetch;
+      const prevPbTok = process.env.PUSHBULLET_ACCESS_TOKEN;
+      const prevPbIden = process.env.PUSHBULLET_DEVICE_IDEN;
+      const prevSmsProv = process.env.SMS_PROVIDER;
+      try {
+        process.env.SMS_PROVIDER = "pushbullet";
+        process.env.PUSHBULLET_ACCESS_TOKEN = "o.LivePushbulletToken9876543210";
+        process.env.PUSHBULLET_DEVICE_IDEN = "ujpah72o0sjAoRtnM0jc";
+        globalThis.fetch = (async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  "Access-Token o.LivePushbulletToken9876543210 rejected by upstream",
+              },
+              debugSecret: "o.LivePushbulletToken9876543210",
+            }),
+            { status: 401, headers: { "content-type": "application/json" } },
+          )) as any;
+
+        const adminToken = process.env.ADMIN_TOKEN || "test-admin-secret-token";
+        const smsRes = await app.handle(
+          jsonPost(
+            "/v2/admin/sms/send",
+            { to: "01012345678", text: "진단 테스트" },
+            { "x-admin-token": adminToken },
+          ),
+        );
+        expect(smsRes.status).toBe(502);
+        const smsText = await smsRes.text();
+        expect(smsText).not.toContain("o.LivePushbulletToken9876543210");
+        const smsJson = JSON.parse(smsText);
+        expect(smsJson.success).toBe(false);
+        expect(smsJson.detail?.raw).toBeUndefined();
+      } finally {
+        globalThis.fetch = origFetch;
+        if (prevPbTok === undefined) delete process.env.PUSHBULLET_ACCESS_TOKEN;
+        else process.env.PUSHBULLET_ACCESS_TOKEN = prevPbTok;
+        if (prevPbIden === undefined) delete process.env.PUSHBULLET_DEVICE_IDEN;
+        else process.env.PUSHBULLET_DEVICE_IDEN = prevPbIden;
+        if (prevSmsProv === undefined) delete process.env.SMS_PROVIDER;
+        else process.env.SMS_PROVIDER = prevSmsProv;
+      }
+    });
+
+    it("cancels locked ReadableStream cleanly on RotatingLLMProvider early break and enforces unified SSRF host guard", async () => {
+      const { MemoryKeyStore } = await import(
+        "../lib/llm/key-manager/stores/memory"
+      );
+      const { RotatingLLMProvider } = await import(
+        "../lib/llm/rotating-provider"
+      );
+      const { isBlockedRemoteImageHost } = await import(
+        "../src/endpoints/v2/llm-endpoints"
+      );
+
+      expect(isBlockedRemoteImageHost("evil..com")).toBe(true);
+      expect(isBlockedRemoteImageHost("100.64.0.1")).toBe(true);
+      expect(isBlockedRemoteImageHost("127.0.0.1.rbndr.us")).toBe(true);
+      expect(isBlockedRemoteImageHost("images.unsplash.com")).toBe(false);
+
+      let streamCancelled = false;
+      const sseStream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(
+            new TextEncoder().encode(
+              'data: {"choices":[{"delta":{"content":"first"}}]}\n\n',
+            ),
+          );
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      });
+
+      const store = new MemoryKeyStore();
+      const keyMap = new Map<string, any>([
+        ["k1", { id: "k1", apiKey: "sk-1", maxConcurrency: 5, weight: 10 }],
+      ]);
+      const provider = new RotatingLLMProvider(store, keyMap);
+      await provider.ensureSynced();
+      const lease = await store.reserveKey();
+      const hs = {
+        response: new Response(sseStream, { status: 200 }),
+        keyId: lease!.keyId,
+        leaseToken: lease!.leaseToken,
+      };
+
+      const received: string[] = [];
+      for await (const tok of provider.streamFromHandshake(hs)) {
+        received.push(tok);
+        break; // Break early while upstream stream remains open
+      }
+      expect(received).toEqual(["first"]);
+      expect(streamCancelled).toBe(true);
+      expect(await store.getActiveLeaseCount("k1")).toBe(0);
+    });
+  });
 });

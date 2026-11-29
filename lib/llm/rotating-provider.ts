@@ -448,6 +448,7 @@ export class RotatingLLMProvider implements LLMProvider {
         clientSignal.removeEventListener("abort", onAbort);
       }
       try {
+        await reader.cancel().catch(() => {});
         reader.releaseLock();
       } catch {
         /* noop */

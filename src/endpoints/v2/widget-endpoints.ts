@@ -105,8 +105,14 @@ export function redactUpstreamLlmError(raw: unknown, maxChars = 300): string {
     .replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
     .replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]")
+    .replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+    .replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
     .replace(
-      /(\b(?:x-api-key|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
+      /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+      "[REDACTED]",
+    )
+    .replace(
+      /(\b(?:x-api-key|apikey|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
       "$1[REDACTED]",
     )
     .replace(/(\bhttps?:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2")
@@ -1476,7 +1482,7 @@ export const v2WidgetEndpoints = async (app: any) => {
             set.status = 500;
             return {
               success: false,
-              error: `read history failed: ${histErr.message}`,
+              error: `read history failed: ${redactUpstreamLlmError(histErr.message)}`,
             };
           }
           const appliedSet = new Set(
@@ -1500,7 +1506,11 @@ export const v2WidgetEndpoints = async (app: any) => {
               { sql: m.content } as never,
             );
             if (execErr) {
-              results.push({ name: m.name, ok: false, error: execErr.message });
+              results.push({
+                name: m.name,
+                ok: false,
+                error: redactUpstreamLlmError(execErr.message),
+              });
               break;
             }
             const { error: trackErr } = await (supabaseClient as any)
@@ -1510,7 +1520,7 @@ export const v2WidgetEndpoints = async (app: any) => {
               results.push({
                 name: m.name,
                 ok: false,
-                error: `applied but history insert failed: ${trackErr.message}`,
+                error: `applied but history insert failed: ${redactUpstreamLlmError(trackErr.message)}`,
               });
               break;
             }
@@ -1532,7 +1542,9 @@ export const v2WidgetEndpoints = async (app: any) => {
           set.status = 500;
           return {
             success: false,
-            error: err instanceof Error ? err.message : String(err),
+            error: redactUpstreamLlmError(
+              err instanceof Error ? err.message : String(err),
+            ),
           };
         }
       },
@@ -1641,9 +1653,15 @@ export const v2WidgetEndpoints = async (app: any) => {
               upsert: false,
             });
           if (error) {
-            console.error("[upload-icon] failed:", error.message);
+            console.error(
+              "[upload-icon] failed:",
+              redactUpstreamLlmError(error.message),
+            );
             set.status = 502;
-            return { success: false, error: error.message };
+            return {
+              success: false,
+              error: redactUpstreamLlmError(error.message),
+            };
           }
           const { data } = supabaseClient.storage
             .from("widget-icons")
@@ -1653,7 +1671,9 @@ export const v2WidgetEndpoints = async (app: any) => {
           set.status = 500;
           return {
             success: false,
-            error: err instanceof Error ? err.message : String(err),
+            error: redactUpstreamLlmError(
+              err instanceof Error ? err.message : String(err),
+            ),
           };
         }
       },
