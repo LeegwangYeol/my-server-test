@@ -191,11 +191,41 @@ async function readBoundedBodyText(
 export const RAW_OBJECT_FIELD_SPANS = Symbol.for("tokki.rawObjectFieldSpans");
 export const IS_FORM_URLENCODED_BODY = Symbol.for("tokki.isFormUrlencodedBody");
 
+function exceedsMaxJsonDepth(text: string, maxDepth = 64): boolean {
+  let depth = 0;
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 34) {
+      i++;
+      while (i < len) {
+        const sc = text.charCodeAt(i);
+        if (sc === 92) {
+          i += 2;
+          continue;
+        }
+        if (sc === 34) break;
+        i++;
+      }
+      continue;
+    }
+    if (c === 123 || c === 91) {
+      depth++;
+      if (depth > maxDepth) return true;
+    } else if (c === 125 || c === 93) {
+      if (depth > 0) depth--;
+    }
+  }
+  return false;
+}
+
 function inspectRootJsonObject(text: string): {
   rootPropCount: number;
   protoPayloadChars: number;
   structuralWsChars: number;
-  maxKnownPrimaryRawChars: number;
+  messageRawChars: number;
+  widgetIdRawChars: number;
+  accessTokenRawChars: number;
   maxKnownAuxRawChars: number;
   unknownRawChars: number;
   duplicateValues: Map<string, unknown[]>;
@@ -207,7 +237,9 @@ function inspectRootJsonObject(text: string): {
   let rootPropCount = 0;
   let protoPayloadChars = 0;
   let structuralWsChars = 0;
-  let maxKnownPrimaryRawChars = 0;
+  let messageRawChars = 0;
+  let widgetIdRawChars = 0;
+  let accessTokenRawChars = 0;
   let maxKnownAuxRawChars = 0;
   let unknownRawChars = 0;
   const len = text.length;
@@ -245,7 +277,9 @@ function inspectRootJsonObject(text: string): {
       rootPropCount: 0,
       protoPayloadChars: 0,
       structuralWsChars,
-      maxKnownPrimaryRawChars: 0,
+      messageRawChars: 0,
+      widgetIdRawChars: 0,
+      accessTokenRawChars: 0,
       maxKnownAuxRawChars: 0,
       unknownRawChars: 0,
       duplicateValues,
@@ -333,13 +367,17 @@ function inspectRootJsonObject(text: string): {
       keyName === "prototype"
     ) {
       protoPayloadChars += keyEnd - keyStart + rawValSpan;
-    } else if (
-      keyName === "message" ||
-      keyName === "widgetId" ||
-      keyName === "accessToken"
-    ) {
-      if (rawValSpan > maxKnownPrimaryRawChars) {
-        maxKnownPrimaryRawChars = rawValSpan;
+    } else if (keyName === "message") {
+      if (rawValSpan > messageRawChars) {
+        messageRawChars = rawValSpan;
+      }
+    } else if (keyName === "widgetId") {
+      if (rawValSpan > widgetIdRawChars) {
+        widgetIdRawChars = rawValSpan;
+      }
+    } else if (keyName === "accessToken") {
+      if (rawValSpan > accessTokenRawChars) {
+        accessTokenRawChars = rawValSpan;
       }
     } else if (
       keyName === "threadId" ||
@@ -378,7 +416,9 @@ function inspectRootJsonObject(text: string): {
     rootPropCount,
     protoPayloadChars,
     structuralWsChars,
-    maxKnownPrimaryRawChars,
+    messageRawChars,
+    widgetIdRawChars,
+    accessTokenRawChars,
     maxKnownAuxRawChars,
     unknownRawChars,
     duplicateValues,
@@ -412,6 +452,19 @@ export const createApp = async (serverless = false) => {
 
       // Attach validated CORS headers for all legitimate cross-origin requests
       applyCorsHeaders();
+
+      if (
+        request.url &&
+        request.url.length > 8192 &&
+        request.method !== "OPTIONS"
+      ) {
+        set.status = 413;
+        applyCorsHeaders();
+        return {
+          success: false,
+          error: "Payload Too Large: request URI exceeds 8KB limit",
+        };
+      }
 
       let pathname = "/";
       try {
@@ -740,7 +793,7 @@ export const createApp = async (serverless = false) => {
           request,
           isPublicWidgetMp ? 16_384 : MAX_REQUEST_BODY_SIZE,
         );
-        if (mpText.length > 0 && isPublicWidgetMp) {
+        if (mpText.length > 0) {
           return mpText;
         }
         return {};
@@ -775,7 +828,10 @@ export const createApp = async (serverless = false) => {
         if (reqPath === "/v2/widget/view" && text.length > 4000) {
           throw new Error("PAYLOAD_TOO_LARGE");
         }
-        if (reqPath === "/v2/widget/create-thread" && text.length > 6000) {
+        if (reqPath === "/v2/widget/create-thread" && text.length > 4500) {
+          throw new Error("PAYLOAD_TOO_LARGE");
+        }
+        if (exceedsMaxJsonDepth(text, 64)) {
           throw new Error("PAYLOAD_TOO_LARGE");
         }
 
@@ -801,12 +857,12 @@ export const createApp = async (serverless = false) => {
             throw new Error("PAYLOAD_TOO_LARGE");
           }
           if (parsed === null) {
+            if (reqPath === "/v2/admin/db/migrate") {
+              return "null";
+            }
             return {};
           }
-          if (isWidgetPublicRoute) {
-            return parsed;
-          }
-          return {};
+          return parsed;
         }
         const protoLimit = reqPath === "/v2/ask" ? 4000 : 2000;
         if (Object.prototype.hasOwnProperty.call(parsed, "__proto__")) {
@@ -829,14 +885,18 @@ export const createApp = async (serverless = false) => {
             rootPropCount,
             protoPayloadChars,
             structuralWsChars,
-            maxKnownPrimaryRawChars,
+            messageRawChars,
+            widgetIdRawChars,
+            accessTokenRawChars,
             maxKnownAuxRawChars,
             unknownRawChars,
             duplicateValues,
             objectFieldSpans,
           } = inspectRootJsonObject(text);
           const maxRootProps = reqPath === "/v2/ask" ? 32 : 12;
-          const primaryRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16_000;
+          const messageRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16_000;
+          const widgetIdRawLimit = reqPath === "/v2/widget/view" ? 2500 : 4_200;
+          const accessTokenRawLimit = reqPath === "/v2/widget/view" ? 2500 : 8_000;
           const auxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 6_000;
           const askMsgHandlesLimit =
             reqPath === "/v2/ask" &&
@@ -846,7 +906,9 @@ export const createApp = async (serverless = false) => {
             rootPropCount > maxRootProps ||
             protoPayloadChars > protoLimit ||
             structuralWsChars > 2000 ||
-            (!askMsgHandlesLimit && maxKnownPrimaryRawChars > primaryRawLimit) ||
+            widgetIdRawChars > widgetIdRawLimit ||
+            accessTokenRawChars > accessTokenRawLimit ||
+            (!askMsgHandlesLimit && messageRawChars > messageRawLimit) ||
             maxKnownAuxRawChars > auxRawLimit ||
             (reqPath !== "/v2/ask" && unknownRawChars > auxRawLimit)
           ) {

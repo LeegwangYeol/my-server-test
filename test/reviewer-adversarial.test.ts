@@ -6579,4 +6579,470 @@ describe("Adversarial Reviewer Verification Suite", () => {
       else process.env.OPENROUTER_API_KEYS = prevOrKeys;
     }
   });
+
+  it("VULN-92: closes /v2/ask SSE ReadableStream without deadlock on request.signal abort, syncs Upstash fail-open handshake-to-release graduation, and blocks >8KB URI, >64-depth JSON, and \\uXXXX widgetId/accessToken bombs with HTTP 413", async () => {
+    const { UpstashRedisKeyStore } = await import("../lib/llm/key-manager/stores/upstash-redis");
+    const widgetStoreMod = await import("../lib/widget-store");
+    const serverlessHandler = (await import("../lambda-src/handler")).default;
+    const { EventEmitter } = await import("node:events");
+    const origFetch = globalThis.fetch;
+    const prevSupaUrl = process.env.SUPABASE_URL;
+    const prevSupaKey = process.env.SUPABASE_SERVICE_KEY;
+    const prevLlmKey = process.env.LLM_API_KEY;
+    const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+
+    try {
+      process.env.SUPABASE_URL = "http://mock-supa-v91.local";
+      process.env.SUPABASE_SERVICE_KEY = "mock-key-v91";
+      delete process.env.LLM_API_KEY;
+      delete process.env.OPENROUTER_API_KEYS;
+      widgetStoreMod.invalidateWidgetCache?.();
+
+      const redisState: Record<string, { state: string; cooldown_until: number; consecutive_429s: number }> = {
+        "k-v91": { state: "RATE_LIMITED", cooldown_until: Date.now() - 100, consecutive_429s: 3 },
+      };
+      let redisUp = true;
+
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (u.startsWith("http://mock-supa-v91.local/rest/v1/")) {
+          const parsed = new URL(u);
+          const method = (init?.method ?? "GET").toUpperCase();
+          if (parsed.pathname.endsWith("/widget") && method === "GET") {
+            const idEq = parsed.searchParams.get("id")?.replace(/^eq\./, "") ?? "";
+            return new Response(
+              JSON.stringify(
+                idEq === "registered-valid-widget"
+                  ? {
+                      id: "registered-valid-widget",
+                      name: "V91 Widget",
+                      theme: "noir",
+                      description: "",
+                      welcome_message: "",
+                      system_prompt: null,
+                      suggested_questions: [],
+                      icon_url: null,
+                      chat_bubble_size: null,
+                      is_deleted: false,
+                      created_at: new Date().toISOString(),
+                      updated_at: new Date().toISOString(),
+                    }
+                  : null,
+              ),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (parsed.pathname.endsWith("/chat_thread") && method === "POST") {
+            return new Response(JSON.stringify({ id: "tid-v91" }), {
+              status: 201,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (u.startsWith("http://mock-upstash-v91.local")) {
+          if (!redisUp) throw new Error("Upstash outage");
+          const body = JSON.parse(String(init?.body ?? "[]"));
+          if (u.endsWith("/pipeline")) {
+            return new Response(JSON.stringify(body.map(() => ({ result: "OK" }))), { status: 200 });
+          }
+          if (u.endsWith("/eval")) {
+            const script = String(body[0]);
+            if (script.includes("ZREM")) {
+              const kid = String(body[2]).replace("openrouter:key:", "");
+              const status = Number(body[4]);
+              const allowFo = String(body[7]) === "1";
+              if (status === 200 && allowFo && redisState[kid]) {
+                redisState[kid].state = "ACTIVE";
+                redisState[kid].consecutive_429s = 0;
+              }
+              return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
+          }
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      // 1. Upstash fail-open handshake (breaker OPEN) -> Redis recovers -> releaseKey(200) graduates Redis state to ACTIVE
+      const store = new UpstashRedisKeyStore("http://mock-upstash-v91.local", "tok", {
+        timeoutMs: 50,
+        breakerDurationMs: 60,
+      });
+      await store.syncKeys([{ id: "k-v91", apiKey: "sk-v91", tier: 0, weight: 10, maxConcurrency: 5 }]);
+      await store.releaseKey("k-v91", "seed", 429, 1000, "rl");
+      (store as any).memoryFallback.records.get("k-v91").cooldownUntil = Date.now() - 50;
+
+      redisUp = false;
+      const fo = await store.reserveKey();
+      await store.reserveKey(["k-v91"]).catch(() => {});
+      await store.reserveKey(["k-v91"]).catch(() => {});
+      expect(await store.acknowledgeHandshake(fo!.keyId, fo!.leaseToken)).toBe(true);
+      await new Promise((r) => setTimeout(r, 75));
+      redisUp = true;
+      await store.releaseKey(fo!.keyId, fo!.leaseToken, 200);
+      expect(redisState["k-v91"].state).toBe("ACTIVE");
+      expect(redisState["k-v91"].consecutive_429s).toBe(0);
+
+      // 2. /v2/ask SSE ReadableStream closes cleanly without deadlock when request.signal aborts mid-stream
+      const app = await createApp(true);
+      const abortCtrl = new AbortController();
+      const sseRes = await app.handle(
+        new Request("http://localhost/v2/ask", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            widgetId: "registered-valid-widget",
+            message: "안녕하세요 긴 답변 스트림 중단 테스트입니다",
+          }),
+          signal: abortCtrl.signal,
+        }),
+      );
+      expect(sseRes.status).toBe(200);
+      const reader = sseRes.body!.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      abortCtrl.abort();
+      const closeOutcome = await Promise.race([
+        (async () => {
+          while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) return "CLOSED";
+          }
+        })(),
+        new Promise<string>((r) => setTimeout(() => r("HUNG"), 400)),
+      ]);
+      expect(closeOutcome).toBe("CLOSED");
+
+      // 3. >8KB URI bomb (app + serverless handler), >64-depth JSON bomb, and \uXXXX widgetId/accessToken bombs return HTTP 413
+      const uriBombRes = await app.handle(
+        new Request(`http://localhost/v2/ask?bomb=${"Q".repeat(8500)}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ widgetId: "registered-valid-widget", message: "hi" }),
+        }),
+      );
+      expect(uriBombRes.status).toBe(413);
+
+      const mockNodeReq = Object.assign(new EventEmitter(), {
+        url: `/v2/ask?bomb=${"Q".repeat(8500)}`,
+        method: "GET",
+        headers: { host: "localhost", origin: "https://tokki.app" },
+        complete: true,
+      });
+      const nodeHdrs: Record<string, string> = {};
+      const mockNodeRes: any = Object.assign(new EventEmitter(), {
+        statusCode: 0,
+        headersSent: false,
+        writableEnded: false,
+        destroyed: false,
+        setHeader(k: string, v: string) {
+          nodeHdrs[k.toLowerCase()] = String(v);
+        },
+        getHeader(k: string) {
+          return nodeHdrs[k.toLowerCase()];
+        },
+        write() {
+          return true;
+        },
+        end() {
+          this.writableEnded = true;
+        },
+      });
+      await serverlessHandler(mockNodeReq as any, mockNodeRes);
+      expect(mockNodeRes.statusCode).toBe(413);
+      expect(nodeHdrs["access-control-allow-origin"]).toBe("https://tokki.app");
+
+      const depthBombRes = await app.handle(
+        new Request("http://localhost/v2/ask", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: `{"widgetId":"registered-valid-widget","message":"hi","browserInfo":${"[".repeat(80)}1${"]".repeat(80)}}`,
+        }),
+      );
+      expect(depthBombRes.status).toBe(413);
+
+      const escapedWidCreateRes = await app.handle(
+        new Request("http://localhost/v2/widget/create-thread", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: `{"widgetId":"${"\\u0041".repeat(800)}"}`,
+        }),
+      );
+      expect(escapedWidCreateRes.status).toBe(413);
+
+      const escapedWidAskRes = await app.handle(
+        new Request("http://localhost/v2/ask", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: `{"widgetId":"${"\\u0041".repeat(800)}","message":"hi"}`,
+        }),
+      );
+      expect(escapedWidAskRes.status).toBe(413);
+
+      const escapedTokAskRes = await app.handle(
+        new Request("http://localhost/v2/ask", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: `{"widgetId":"registered-valid-widget","message":"hi","accessToken":"${"\\u0041".repeat(1500)}"}`,
+        }),
+      );
+      expect(escapedTokAskRes.status).toBe(413);
+    } finally {
+      globalThis.fetch = origFetch;
+      widgetStoreMod.invalidateWidgetCache?.();
+      if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSupaUrl;
+      if (prevSupaKey === undefined) delete process.env.SUPABASE_SERVICE_KEY;
+      else process.env.SUPABASE_SERVICE_KEY = prevSupaKey;
+      if (prevLlmKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = prevLlmKey;
+      if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+      else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+    }
+  });
+
+  it("VULN-93: normalizeIp canonicalizes RFC 5952 IPv6 & blocks non-IP LRU poisoning, /v2/admin/db/migrate blocks non-object/typo live-DDL execution, Retry-After blocks non-RFC numeric Date.parse quirks, /v2/ask skips fresh-thread DB SELECT under queued 429s, and handler detaches res error listeners", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { extractRetryAfterMs, dbFallbackQueue } = await import(
+      "../lib/queue/fallback-queue"
+    );
+    const { sendViaPushbullet } = await import("../lib/sms/pushbullet");
+    const widgetStoreMod = await import("../lib/widget-store");
+    const serverlessHandler = (await import("../lambda-src/handler")).default;
+
+    // 1. normalizeIp RFC 5952 IPv6 canonicalization, global zone-ID stripping, and non-IP rejection
+    expect(normalizeIp("2001:0db8:0000:0000:0000:0000:0000:0001")).toBe("2001:db8::1");
+    expect(normalizeIp("2001:0DB8:0:0::0001")).toBe("2001:db8::1");
+    expect(normalizeIp("[2001:db8::1%spoof99]:8443")).toBe("2001:db8::1");
+    expect(normalizeIp("0:0:0:0:0:ffff:192.0.2.1")).toBe("::ffff:192.0.2.1");
+    expect(normalizeIp("[fe80:0000:0000::0001%eth0]:8080")).toBe("fe80::1%eth0");
+    expect(normalizeIp("999.999.999.999")).toBe("127.0.0.1");
+    expect(normalizeIp("010.001.002.003")).toBe("127.0.0.1");
+    expect(normalizeIp("spoof:bucket:1")).toBe("127.0.0.1");
+    expect(normalizeIp("arbitrary-non-ip-token")).toBe("127.0.0.1");
+
+    // 2. extractRetryAfterMs rejects V8/JSC numeric-date quirks ("12.31.2099", "-5") while supporting fractional 's' and Date skew
+    expect(extractRetryAfterMs({ headers: { "retry-after": "12.31.2099" } })).toBeUndefined();
+    expect(extractRetryAfterMs({ headers: { "retry-after": "-5" } })).toBeUndefined();
+    expect(extractRetryAfterMs({ headers: { "retry-after": "1.5s" } })).toBe(1500);
+
+    const origFetch = globalThis.fetch;
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    const prevSupaUrl = process.env.SUPABASE_URL;
+    const prevSupaKey = process.env.SUPABASE_SERVICE_KEY;
+    const prevLlmKey = process.env.LLM_API_KEY;
+    const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+    const prevPbUrl = process.env.PUSHBULLET_API_URL;
+    const prevPbTok = process.env.PUSHBULLET_ACCESS_TOKEN;
+    const prevPbIden = process.env.PUSHBULLET_DEVICE_IDEN;
+
+    let rpcExecCount = 0;
+    let chatMessageSelectCount = 0;
+
+    try {
+      process.env.ADMIN_TOKEN = "v91-admin-secret";
+      process.env.SUPABASE_URL = "http://mock-supabase-v91.local";
+      process.env.SUPABASE_SERVICE_KEY = "mock-service-key-v91";
+      delete process.env.LLM_API_KEY;
+      delete process.env.OPENROUTER_API_KEYS;
+      process.env.PUSHBULLET_API_URL = "http://mock-pb-v91.local";
+      process.env.PUSHBULLET_ACCESS_TOKEN = "o.testPbTokV91";
+      process.env.PUSHBULLET_DEVICE_IDEN = "iden-v91";
+      widgetStoreMod.invalidateWidgetCache?.();
+      dbFallbackQueue.clear();
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (u.includes("mock-pb-v91.local")) {
+          return new Response(JSON.stringify({ error: { message: "Rate limit" } }), {
+            status: 429,
+            headers: { "content-type": "application/json", "retry-after": "12.31.2099" },
+          });
+        }
+        if (u.includes("mock-supabase-v91.local")) {
+          const parsed = new URL(u);
+          if (parsed.pathname.includes("/rpc/admin_exec_sql")) {
+            rpcExecCount++;
+            return new Response("null", { status: 200 });
+          }
+          if (parsed.pathname.endsWith("/_migration_history")) {
+            return new Response("[]", {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (parsed.pathname.endsWith("/widget")) {
+            return new Response(
+              JSON.stringify({
+                id: "registered-valid-widget",
+                name: "V91",
+                theme: "noir",
+                description: "",
+                welcome_message: "",
+                system_prompt: null,
+                suggested_questions: [],
+                icon_url: null,
+                chat_bubble_size: null,
+                is_deleted: false,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (parsed.pathname.endsWith("/chat_thread")) {
+            return new Response(JSON.stringify({ id: "fresh-tid-v91" }), {
+              status: 201,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (parsed.pathname.endsWith("/chat_message")) {
+            if (method === "GET") chatMessageSelectCount++;
+            return new Response("[]", {
+              status: method === "POST" ? 201 : 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      // Pushbullet malformed Retry-After "12.31.2099" falls back to 5s instead of 73-year lockout
+      const pbRes = await sendViaPushbullet({
+        phoneNumber: "01012345678",
+        text: "diag",
+        maxRetries: 0,
+      });
+      expect(pbRes.status).toBe(429);
+      expect(pbRes.retryAfterSeconds).toBe(5);
+
+      const app = await createApp(true);
+
+      // 3. /v2/admin/db/migrate blocks non-object JSON, multipart coercion, and snake_case {"dry_run": true} from running live DDL
+      for (const badBody of ['["dryRun"]', '"dryRun"', "true", "null"]) {
+        const res = await app.handle(
+          new Request("http://localhost/v2/admin/db/migrate", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-admin-token": "v91-admin-secret",
+            },
+            body: badBody,
+          }),
+        );
+        expect([400, 422]).toContain(res.status);
+      }
+
+      const mpForm = new FormData();
+      mpForm.append("dryRun", "true");
+      const resMp = await app.handle(
+        new Request("http://localhost/v2/admin/db/migrate", {
+          method: "POST",
+          headers: { "x-admin-token": "v91-admin-secret" },
+          body: mpForm,
+        }),
+      );
+      expect([400, 422]).toContain(resMp.status);
+
+      const resSnake = await app.handle(
+        new Request("http://localhost/v2/admin/db/migrate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "v91-admin-secret",
+          },
+          body: JSON.stringify({ dry_run: true }),
+        }),
+      );
+      expect(resSnake.status).toBe(400);
+      expect(rpcExecCount).toBe(0);
+
+      const resValidDry = await app.handle(
+        new Request("http://localhost/v2/admin/db/migrate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "v91-admin-secret",
+          },
+          body: JSON.stringify({ dryRun: true }),
+        }),
+      );
+      expect(resValidDry.status).toBe(200);
+      const dryJson = (await resValidDry.json()) as any;
+      expect(dryJson.dryRun).toBe(true);
+      expect(rpcExecCount).toBe(0);
+
+      // 4. /v2/ask skips redundant chat_message SELECT on brand-new threads even when dbFallbackQueue holds unrelated pending jobs
+      dbFallbackQueue.enqueue(
+        { threadId: "other-thread", role: "user", content: "queued", createdAt: new Date().toISOString() },
+        { type: "db_chat_message", initialDelayMs: 60_000 },
+      );
+      expect(dbFallbackQueue.size).toBe(1);
+      const askRes = await app.handle(
+        new Request("http://localhost/v2/ask", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ widgetId: "registered-valid-widget", message: "안녕" }),
+        }),
+      );
+      expect(askRes.status).toBe(200);
+      await askRes.text();
+      expect(chatMessageSelectCount).toBe(0);
+
+      // 5. lambda-src/handler.ts detaches res "error" & "close" listeners after streaming finishes
+      const reqEmitter = Object.assign(new EventEmitter(), {
+        url: "/v1/healthz",
+        method: "GET",
+        headers: { host: "localhost" },
+        complete: true,
+      });
+      const resEmitter = Object.assign(new EventEmitter(), {
+        statusCode: 0,
+        destroyed: false,
+        writableEnded: false,
+        headersSent: false,
+        setHeader() {},
+        getHeader() {
+          return undefined;
+        },
+        write() {
+          return true;
+        },
+        end() {
+          this.writableEnded = true;
+        },
+      });
+      for (let i = 0; i < 15; i++) {
+        resEmitter.writableEnded = false;
+        await serverlessHandler(reqEmitter as any, resEmitter as any);
+      }
+      expect(resEmitter.listenerCount("error")).toBe(0);
+      expect(resEmitter.listenerCount("close")).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+      dbFallbackQueue.clear();
+      widgetStoreMod.invalidateWidgetCache?.();
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+      if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSupaUrl;
+      if (prevSupaKey === undefined) delete process.env.SUPABASE_SERVICE_KEY;
+      else process.env.SUPABASE_SERVICE_KEY = prevSupaKey;
+      if (prevLlmKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = prevLlmKey;
+      if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+      else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+      if (prevPbUrl === undefined) delete process.env.PUSHBULLET_API_URL;
+      else process.env.PUSHBULLET_API_URL = prevPbUrl;
+      if (prevPbTok === undefined) delete process.env.PUSHBULLET_ACCESS_TOKEN;
+      else process.env.PUSHBULLET_ACCESS_TOKEN = prevPbTok;
+      if (prevPbIden === undefined) delete process.env.PUSHBULLET_DEVICE_IDEN;
+      else process.env.PUSHBULLET_DEVICE_IDEN = prevPbIden;
+    }
+  });
 });

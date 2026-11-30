@@ -28,17 +28,38 @@ const MAX_PUSHBULLET_WAIT_MS = 2500;
 function parsePushbulletRetryMs(headers: Headers): number | undefined {
   const retryAfter = headers.get("retry-after")?.trim();
   if (retryAfter) {
-    if (/^\d+(\.\d+)?$/.test(retryAfter)) {
+    if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(retryAfter)) {
       const sec = parseFloat(retryAfter);
       if (Number.isFinite(sec) && sec >= 0) {
-        return Math.ceil(sec * 1000) + 100 + Math.floor(Math.random() * 250);
+        return Math.min(
+          3_600_000,
+          Math.ceil(sec * 1000) + 100 + Math.floor(Math.random() * 250),
+        );
       }
+      return undefined;
     }
-    const parsedDate = Date.parse(retryAfter);
-    if (!Number.isNaN(parsedDate)) {
-      const diff = parsedDate - Date.now();
-      if (diff > 0) {
-        return Math.ceil(diff) + 100 + Math.floor(Math.random() * 250);
+    if (
+      Number.isNaN(Number(retryAfter)) &&
+      !/^[\d.+-]+$/.test(retryAfter) &&
+      (/[a-zA-Z]{3}/.test(retryAfter) || /^\d{4}-\d{2}-\d{2}[T\s]/i.test(retryAfter))
+    ) {
+      const parsedDate = Date.parse(retryAfter);
+      if (!Number.isNaN(parsedDate)) {
+        const serverDate = headers.get("date")?.trim();
+        let skew = 0;
+        if (serverDate) {
+          const parsedServer = Date.parse(serverDate);
+          if (!Number.isNaN(parsedServer)) {
+            skew = parsedServer - Date.now();
+          }
+        }
+        const diff = parsedDate - (Date.now() + skew);
+        if (diff > 0) {
+          return Math.min(
+            3_600_000,
+            Math.ceil(diff) + 100 + Math.floor(Math.random() * 250),
+          );
+        }
       }
     }
   }

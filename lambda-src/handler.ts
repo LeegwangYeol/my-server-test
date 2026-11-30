@@ -100,6 +100,13 @@ const toWebRequest = (
     req.headers["x-forwarded-proto"] as string | string[] | undefined,
   );
   const baseOrigin = `${protocol}://${host}`;
+  if (typeof req.url === "string" && req.url.length > 8192) {
+    const uriTooLongErr: Error & { statusCode?: number } = new Error(
+      "Payload Too Large: request URI exceeds 8KB limit",
+    );
+    uriTooLongErr.statusCode = 413;
+    throw uriTooLongErr;
+  }
   const safePath = sanitizeRequestPath(req.url, baseOrigin);
   const url = `${baseOrigin}${safePath}`;
 
@@ -225,9 +232,10 @@ const writeWebResponse = async (
     return;
   }
 
-  // Prevent unhandled error event on abrupt socket reset
+  // Prevent unhandled error event on abrupt socket reset without accumulating listeners on reused responses
+  const onResError = () => {};
   if (typeof res.on === "function") {
-    res.on("error", () => {});
+    res.on("error", onResError);
   }
 
   const reader = webRes.body.getReader();
@@ -295,6 +303,7 @@ const writeWebResponse = async (
     void reader.cancel().catch(() => {});
     if (typeof res.off === "function") {
       res.off("close", onClose);
+      res.off("error", onResError);
     }
   }
 };

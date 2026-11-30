@@ -265,8 +265,12 @@ export async function sendNaverMail(
     throw execRes.error || new Error("Failed to send mail");
   } catch (err: unknown) {
     resetTransporterCache();
-    const message = err instanceof Error ? err.message : String(err);
-    console.error("[lib/mail/naver] sendNaverMail error:", message);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeLogMsg = rawMsg
+      .replace(/(\bhttps?:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2")
+      .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]")
+      .slice(0, 300);
+    console.error("[lib/mail/naver] sendNaverMail error:", safeLogMsg);
     throw explainSmtpError(err);
   }
 }

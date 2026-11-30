@@ -10217,7 +10217,7 @@ var require_dist2 = __commonJS({
     };
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.Agent = void 0;
-    var net2 = __importStar2(require("net"));
+    var net3 = __importStar2(require("net"));
     var http = __importStar2(require("http"));
     var https_1 = require("https");
     __exportStar2(require_helpers(), exports2);
@@ -10257,7 +10257,7 @@ var require_dist2 = __commonJS({
         if (!this.sockets[name]) {
           this.sockets[name] = [];
         }
-        const fakeSocket = new net2.Socket({ writable: false });
+        const fakeSocket = new net3.Socket({ writable: false });
         this.sockets[name].push(fakeSocket);
         this.totalSocketCount++;
         return fakeSocket;
@@ -10469,7 +10469,7 @@ var require_dist3 = __commonJS({
     };
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.HttpsProxyAgent = void 0;
-    var net2 = __importStar2(require("net"));
+    var net3 = __importStar2(require("net"));
     var tls = __importStar2(require("tls"));
     var assert_1 = __importDefault2(require("assert"));
     var debug_1 = __importDefault2(require_src());
@@ -10478,7 +10478,7 @@ var require_dist3 = __commonJS({
     var parse_proxy_response_1 = require_parse_proxy_response();
     var debug2 = (0, debug_1.default)("https-proxy-agent");
     var setServernameFromNonIpHost = (options) => {
-      if (options.servername === void 0 && options.host && !net2.isIP(options.host)) {
+      if (options.servername === void 0 && options.host && !net3.isIP(options.host)) {
         return {
           ...options,
           servername: options.host
@@ -10518,10 +10518,10 @@ var require_dist3 = __commonJS({
           socket = tls.connect(setServernameFromNonIpHost(this.connectOpts));
         } else {
           debug2("Creating `net.Socket`: %o", this.connectOpts);
-          socket = net2.connect(this.connectOpts);
+          socket = net3.connect(this.connectOpts);
         }
         const headers = typeof this.proxyHeaders === "function" ? this.proxyHeaders() : { ...this.proxyHeaders };
-        const host = net2.isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
+        const host = net3.isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
         let payload = `CONNECT ${host}:${opts.port} HTTP/1.1\r
 `;
         if (proxy.username || proxy.password) {
@@ -10554,7 +10554,7 @@ var require_dist3 = __commonJS({
           return socket;
         }
         socket.destroy();
-        const fakeSocket = new net2.Socket({ writable: false });
+        const fakeSocket = new net3.Socket({ writable: false });
         fakeSocket.readable = true;
         req.once("socket", (s) => {
           debug2("Replaying proxy buffer for failed request");
@@ -673827,7 +673827,7 @@ var require_fetch2 = __commonJS({
     var { PassThrough } = require("stream");
     var Cookies = require_cookies();
     var packageData = require_package4();
-    var net2 = require("net");
+    var net3 = require("net");
     var errors = require_errors2();
     var MAX_REDIRECTS = 5;
     module2.exports = function(url, options) {
@@ -673927,7 +673927,7 @@ var require_fetch2 = __commonJS({
       if (options.tls) {
         Object.assign(reqOptions, options.tls);
       }
-      if (parsed.protocol === "https:" && parsed.hostname && parsed.hostname !== reqOptions.host && !net2.isIP(parsed.hostname) && !reqOptions.servername) {
+      if (parsed.protocol === "https:" && parsed.hostname && parsed.hostname !== reqOptions.host && !net3.isIP(parsed.hostname) && !reqOptions.servername) {
         reqOptions.servername = parsed.hostname;
       }
       try {
@@ -674063,7 +674063,7 @@ var require_shared = __commonJS({
     var nmfetch = require_fetch2();
     var errors = require_errors2();
     var dns = require("dns");
-    var net2 = require("net");
+    var net3 = require("net");
     var os = require("os");
     var DNS_TTL = 5 * 60 * 1e3;
     var CACHE_CLEANUP_INTERVAL = 30 * 1e3;
@@ -674131,7 +674131,7 @@ var require_shared = __commonJS({
       if (!options.host && options.servername) {
         options.host = options.servername;
       }
-      if (!options.host || net2.isIP(options.host)) {
+      if (!options.host || net3.isIP(options.host)) {
         const value = {
           addresses: [options.host],
           servername: options.servername || false
@@ -680044,7 +680044,7 @@ var require_dkim = __commonJS({
 var require_http_proxy_client = __commonJS({
   "node_modules/nodemailer/lib/smtp-connection/http-proxy-client.js"(exports2, module2) {
     "use strict";
-    var net2 = require("net");
+    var net3 = require("net");
     var tls = require("tls");
     var urllib = require("url");
     var errors = require_errors2();
@@ -680059,7 +680059,7 @@ var require_http_proxy_client = __commonJS({
         options.rejectUnauthorized = false;
         connect = tls.connect.bind(tls);
       } else {
-        connect = net2.connect.bind(net2);
+        connect = net3.connect.bind(net3);
       }
       let socket;
       let finished = false;
@@ -680417,7 +680417,7 @@ var require_mailer = __commonJS({
     var urllib = require("url");
     var packageData = require_package4();
     var MailMessage = require_mail_message();
-    var net2 = require("net");
+    var net3 = require("net");
     var dns = require("dns");
     var crypto12 = require("crypto");
     var Mail = class extends EventEmitter {
@@ -680730,7 +680730,7 @@ var require_mailer = __commonJS({
                   });
                 });
               };
-              if (net2.isIP(proxy.hostname)) {
+              if (net3.isIP(proxy.hostname)) {
                 return connect(proxy.hostname);
               }
               return dns.resolve(proxy.hostname, (err2, address) => {
@@ -680886,7 +680886,7 @@ var require_smtp_connection = __commonJS({
     "use strict";
     var packageInfo = require_package4();
     var { EventEmitter } = require("events");
-    var net2 = require("net");
+    var net3 = require("net");
     var tls = require("tls");
     var os = require("os");
     var crypto12 = require("crypto");
@@ -680916,7 +680916,7 @@ var require_smtp_connection = __commonJS({
         this.alreadySecured = !!this.options.secured;
         this.port = Number(this.options.port) || (this.secureConnection ? 465 : 587);
         this.host = this.options.host || "localhost";
-        this.servername = this.options.servername ? this.options.servername : !net2.isIP(this.host) ? this.host : false;
+        this.servername = this.options.servername ? this.options.servername : !net3.isIP(this.host) ? this.host : false;
         this.allowInternalNetworkInterfaces = this.options.allowInternalNetworkInterfaces || false;
         if (typeof this.options.secure === "undefined" && this.port === 465) {
           this.secureConnection = true;
@@ -681075,7 +681075,7 @@ var require_smtp_connection = __commonJS({
       _connectToHost(opts, secure) {
         this._connectionAttemptId++;
         const currentAttemptId = this._connectionAttemptId;
-        const connectFn = secure ? tls.connect : net2.connect;
+        const connectFn = secure ? tls.connect : net3.connect;
         try {
           this._socket = connectFn(opts, () => {
             if (this._connectionAttemptId !== currentAttemptId) {
@@ -701846,7 +701846,7 @@ function extractRetryAfterMs(err) {
   }
   if (typeof rawHeader === "string") {
     const trimmed = rawHeader.trim();
-    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(trimmed)) {
       const sec = parseFloat(trimmed);
       if (!isNaN(sec) && Number.isFinite(sec) && sec > 0) {
         if (sec > 1e9) {
@@ -701855,11 +701855,23 @@ function extractRetryAfterMs(err) {
         }
         return Math.ceil(sec * 1e3);
       }
+      return void 0;
+    }
+    if (!Number.isNaN(Number(trimmed)) || /^[\d.+-]+$/.test(trimmed) || !(/[a-zA-Z]{3}/.test(trimmed) || /^\d{4}-\d{2}-\d{2}[T\s]/i.test(trimmed))) {
+      return void 0;
     }
     const timestamp = Date.parse(trimmed);
     if (!isNaN(timestamp) && Number.isFinite(timestamp)) {
-      const delta = timestamp - Date.now();
-      return delta > 0 ? Math.ceil(delta) : void 0;
+      const rawDateHdr = anyErr.headers?.get?.("date") ?? anyErr.headers?.get?.("Date") ?? anyErr.headers?.["date"] ?? anyErr.headers?.["Date"] ?? anyErr.response?.headers?.get?.("date") ?? anyErr.response?.headers?.get?.("Date") ?? anyErr.response?.headers?.["date"] ?? anyErr.response?.headers?.["Date"];
+      let skew = 0;
+      if (typeof rawDateHdr === "string") {
+        const parsedServerDate = Date.parse(rawDateHdr);
+        if (!Number.isNaN(parsedServerDate)) {
+          skew = parsedServerDate - Date.now();
+        }
+      }
+      const delta = timestamp - (Date.now() + skew);
+      return delta > 0 ? Math.min(36e5, Math.ceil(delta)) : void 0;
     }
   }
   return void 0;
@@ -714664,6 +714676,7 @@ var UpstashRedisKeyStore = class {
       return;
     }
     let l1CanaryGraduatedOnRelease = false;
+    const hadPendingCanaryGrad = statusCode === 200 && this.pendingCanaryGraduations.get(keyId) === leaseToken;
     try {
       if (wasFailOpenLease && statusCode === 200) {
         l1CanaryGraduatedOnRelease = await this.memoryFallback.acknowledgeHandshake(
@@ -714671,6 +714684,7 @@ var UpstashRedisKeyStore = class {
           leaseToken
         );
       }
+      const allowFailOpenGrad = l1CanaryGraduatedOnRelease || hadPendingCanaryGrad;
       const safeStatus = typeof statusCode === "number" && Number.isFinite(statusCode) ? Math.trunc(statusCode) : 0;
       const safeCooldown = typeof cooldown === "number" && Number.isFinite(cooldown) && cooldown >= 0 ? Math.floor(cooldown) : 0;
       await this.evalLua(
@@ -714681,13 +714695,14 @@ var UpstashRedisKeyStore = class {
           safeStatus,
           safeCooldown,
           sliceWellFormedUtf16(errMsg, 200),
-          l1CanaryGraduatedOnRelease ? "1" : "0"
+          allowFailOpenGrad ? "1" : "0"
         ]
       );
       this.recordSuccess();
-      if (l1CanaryGraduatedOnRelease) {
+      if (allowFailOpenGrad) {
         this.pendingCanaryGraduations.delete(keyId);
       }
+      clearPendingGraduationOnError();
       const remSet = this.pendingLeaseRemovals.get(keyId);
       if (remSet) {
         remSet.delete(leaseToken);
@@ -714697,7 +714712,7 @@ var UpstashRedisKeyStore = class {
     } catch (err) {
       this.recordFailure(err);
       const preState = (await this.memoryFallback.getAllStates()).find((s) => s.id === keyId);
-      const wasL1Canary = l1CanaryGraduatedOnRelease || statusCode === 200 && preState?.status === "WARMUP" && preState.canaryToken === leaseToken;
+      const wasL1Canary = l1CanaryGraduatedOnRelease || hadPendingCanaryGrad || statusCode === 200 && preState?.status === "WARMUP" && preState.canaryToken === leaseToken;
       await this.memoryFallback.releaseKey(keyId, leaseToken, statusCode, cooldown, errMsg);
       if (wasL1Canary) {
         this.pendingCanaryGraduations.set(keyId, leaseToken);
@@ -716862,7 +716877,10 @@ var v2WidgetEndpoints = async (app) => {
         try {
           threadId = await createThread(widgetId);
         } catch (err) {
-          console.error("[v2/widget/create-thread] createThread failed:", err);
+          console.error(
+            "[v2/widget/create-thread] createThread failed:",
+            redactUpstreamLlmError(err instanceof Error ? err.message : String(err))
+          );
           set.status = 500;
           return { success: false, error: "Failed to create thread" };
         }
@@ -717159,7 +717177,7 @@ var v2WidgetEndpoints = async (app) => {
           const appendRes = await appendMessage(threadId, "user", userMessage);
           persistedUser = appendRes !== false;
         }
-        const rawHistory = !threadId ? [] : createdFreshThread && persistedUser && dbFallbackQueue.size === 0 ? [
+        const rawHistory = !threadId ? [] : createdFreshThread && persistedUser ? [
           {
             id: 1,
             thread_id: threadId,
@@ -717251,13 +717269,22 @@ var v2WidgetEndpoints = async (app) => {
           const fallback = pickReply(userMessage);
           const stream = new ReadableStream({
             async start(controller) {
+              const enqueueSafe = (chunk) => {
+                try {
+                  controller.enqueue(chunk);
+                  return true;
+                } catch {
+                  abortController.abort();
+                  return false;
+                }
+              };
               try {
                 for (const tk of chunkText(fallback)) {
                   if (abortController.signal.aborted) break;
                   const safe = tk.replace(/%/g, "%25").replace(/ /g, "%20").replace(/\n/g, "%0a").replace(/\r/g, "%0d");
-                  controller.enqueue(enc.encode(`data: ${safe}
+                  if (!enqueueSafe(enc.encode(`data: ${safe}
 
-`));
+`))) break;
                   await sleep5(40);
                 }
               } finally {
@@ -717270,13 +717297,13 @@ var v2WidgetEndpoints = async (app) => {
                   }
                 }
                 if (!abortController.signal.aborted) {
-                  controller.enqueue(enc.encode(`data: [DONE]
+                  enqueueSafe(enc.encode(`data: [DONE]
 
 `));
-                  try {
-                    controller.close();
-                  } catch {
-                  }
+                }
+                try {
+                  controller.close();
+                } catch {
                 }
               }
             },
@@ -717364,9 +717391,13 @@ var v2WidgetEndpoints = async (app) => {
           const enc = new TextEncoder();
           const sendChunk = (controller, text) => {
             const safe = text.replace(/%/g, "%25").replace(/ /g, "%20").replace(/\n/g, "%0a").replace(/\r/g, "%0d");
-            controller.enqueue(enc.encode(`data: ${safe}
+            try {
+              controller.enqueue(enc.encode(`data: ${safe}
 
 `));
+            } catch {
+              abortController.abort();
+            }
           };
           const MAX_ASSISTANT_RESPONSE_CHARS = 1e5;
           let assistantBuffer = "";
@@ -717407,13 +717438,16 @@ var v2WidgetEndpoints = async (app) => {
                   }
                 }
                 if (!abortController.signal.aborted) {
-                  controller.enqueue(enc.encode(`data: [DONE]
+                  try {
+                    controller.enqueue(enc.encode(`data: [DONE]
 
 `));
-                  try {
-                    controller.close();
                   } catch {
                   }
+                }
+                try {
+                  controller.close();
+                } catch {
                 }
               }
             },
@@ -717638,6 +717672,24 @@ var v2WidgetEndpoints = async (app) => {
       }) => {
         const deny = requireAdmin(headers, set);
         if (deny) return deny;
+        if (body !== void 0) {
+          if (body === null || typeof body !== "object" || Array.isArray(body)) {
+            set.status = 400;
+            return { success: false, error: "request body must be a JSON object" };
+          }
+          const unknownKeys = Object.keys(body).filter((k) => k !== "dryRun");
+          if (unknownKeys.length > 0) {
+            set.status = 400;
+            return {
+              success: false,
+              error: `unknown field '${unknownKeys[0]}' in /v2/admin/db/migrate (use 'dryRun')`
+            };
+          }
+          if (body.dryRun !== void 0 && body.dryRun !== null && typeof body.dryRun !== "boolean") {
+            set.status = 400;
+            return { success: false, error: "dryRun must be a boolean" };
+          }
+        }
         try {
           let appliedRows = null;
           let histErr = null;
@@ -717714,9 +717766,7 @@ var v2WidgetEndpoints = async (app) => {
         }
       },
       {
-        body: t.Optional(
-          t.Object({ dryRun: t.Optional(t.Union([t.Boolean(), t.Null()])) })
-        ),
+        body: t.Optional(t.Any()),
         detail: {
           tags: ["API"],
           description: "Auto-apply pending Supabase migrations"
@@ -718276,8 +718326,9 @@ async function sendNaverMail(input, options) {
     throw execRes.error || new Error("Failed to send mail");
   } catch (err) {
     resetTransporterCache();
-    const message = err instanceof Error ? err.message : String(err);
-    console.error("[lib/mail/naver] sendNaverMail error:", message);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeLogMsg = rawMsg.replace(/(\bhttps?:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2").replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").slice(0, 300);
+    console.error("[lib/mail/naver] sendNaverMail error:", safeLogMsg);
     throw explainSmtpError(err);
   }
 }
@@ -718491,17 +718542,34 @@ var MAX_PUSHBULLET_WAIT_MS = 2500;
 function parsePushbulletRetryMs(headers) {
   const retryAfter = headers.get("retry-after")?.trim();
   if (retryAfter) {
-    if (/^\d+(\.\d+)?$/.test(retryAfter)) {
+    if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(retryAfter)) {
       const sec = parseFloat(retryAfter);
       if (Number.isFinite(sec) && sec >= 0) {
-        return Math.ceil(sec * 1e3) + 100 + Math.floor(Math.random() * 250);
+        return Math.min(
+          36e5,
+          Math.ceil(sec * 1e3) + 100 + Math.floor(Math.random() * 250)
+        );
       }
+      return void 0;
     }
-    const parsedDate = Date.parse(retryAfter);
-    if (!Number.isNaN(parsedDate)) {
-      const diff = parsedDate - Date.now();
-      if (diff > 0) {
-        return Math.ceil(diff) + 100 + Math.floor(Math.random() * 250);
+    if (Number.isNaN(Number(retryAfter)) && !/^[\d.+-]+$/.test(retryAfter) && (/[a-zA-Z]{3}/.test(retryAfter) || /^\d{4}-\d{2}-\d{2}[T\s]/i.test(retryAfter))) {
+      const parsedDate = Date.parse(retryAfter);
+      if (!Number.isNaN(parsedDate)) {
+        const serverDate = headers.get("date")?.trim();
+        let skew = 0;
+        if (serverDate) {
+          const parsedServer = Date.parse(serverDate);
+          if (!Number.isNaN(parsedServer)) {
+            skew = parsedServer - Date.now();
+          }
+        }
+        const diff = parsedDate - (Date.now() + skew);
+        if (diff > 0) {
+          return Math.min(
+            36e5,
+            Math.ceil(diff) + 100 + Math.floor(Math.random() * 250)
+          );
+        }
       }
     }
   }
@@ -719601,6 +719669,7 @@ var healthzEndpoint = async (app) => {
 };
 
 // lib/rate-limit/index.ts
+var import_node_net = __toESM(require("node:net"));
 var SlidingWindowRateLimiter = class {
   constructor(maxEntries = 5e3) {
     this.cache = /* @__PURE__ */ new Map();
@@ -719754,6 +719823,39 @@ function resolvePolicy(pathname, method = "GET") {
   if (p === "" || p === "/" || p === "/v1/healthz" || p === "/hello" || p === "/api/hello") return ROUTE_POLICIES.public;
   return ROUTE_POLICIES.default;
 }
+function canonicalizeIpv6ForRateLimit(rawCandidate) {
+  let addrPart = rawCandidate;
+  let zonePart = "";
+  const pctIdx = rawCandidate.indexOf("%");
+  if (pctIdx !== -1) {
+    addrPart = rawCandidate.slice(0, pctIdx);
+    zonePart = rawCandidate.slice(pctIdx + 1);
+    if (!zonePart || zonePart.length > 32 || !/^[a-zA-Z0-9._-]+$/.test(zonePart)) {
+      return "127.0.0.1";
+    }
+  }
+  if (!addrPart || !import_node_net.default.isIPv6(addrPart)) {
+    return "127.0.0.1";
+  }
+  const hasDottedIpv4Tail = /\d+\.\d+\.\d+\.\d+$/.test(addrPart);
+  try {
+    const canonical = new URL(`http://[${addrPart}]/`).hostname.slice(1, -1).toLowerCase();
+    if (!canonical) return "127.0.0.1";
+    let formatted = canonical;
+    if (hasDottedIpv4Tail) {
+      const mappedHex = canonical.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+      if (mappedHex) {
+        const hi = Number.parseInt(mappedHex[1], 16);
+        const lo = Number.parseInt(mappedHex[2], 16);
+        formatted = `::ffff:${hi >> 8 & 255}.${hi & 255}.${lo >> 8 & 255}.${lo & 255}`;
+      }
+    }
+    const isScopedLocal = /^fe[89ab][0-9a-f]:/.test(formatted) || /^ff0[12]:/.test(formatted);
+    return zonePart && isScopedLocal ? `${formatted}%${zonePart}` : formatted;
+  } catch {
+    return "127.0.0.1";
+  }
+}
 function normalizeIp(raw) {
   let ip = (raw || "").trim();
   if (!ip) return "127.0.0.1";
@@ -719761,23 +719863,23 @@ function normalizeIp(raw) {
   if (!ip || ip.length > 128 || /[\s\x00-\x1f\x7f]/.test(ip)) return "127.0.0.1";
   const bracketMatch = ip.match(/^\[([a-zA-Z0-9:.%_\-]+)\](?::\d+)?$/);
   if (bracketMatch) {
-    return bracketMatch[1].toLowerCase();
+    return canonicalizeIpv6ForRateLimit(bracketMatch[1]);
   }
   const ipv4PortMatch = ip.match(/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d+$/);
   if (ipv4PortMatch) {
-    return ipv4PortMatch[1];
+    return import_node_net.default.isIPv4(ipv4PortMatch[1]) ? ipv4PortMatch[1] : "127.0.0.1";
   }
-  if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)) {
+  if (import_node_net.default.isIPv4(ip)) {
     return ip;
   }
   if (ip.includes(":")) {
     const mappedPortMatch = ip.match(/^((?:[a-fA-F0-9:]+:)?\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d+$/);
     if (mappedPortMatch) {
-      return mappedPortMatch[1].toLowerCase();
+      return canonicalizeIpv6ForRateLimit(mappedPortMatch[1]);
     }
-    return ip.toLowerCase();
+    return canonicalizeIpv6ForRateLimit(ip);
   }
-  return ip;
+  return "127.0.0.1";
 }
 function extractClientIp(req) {
   if (!req) return "127.0.0.1";
@@ -719981,6 +720083,33 @@ async function readBoundedBodyText(request, maxBytes) {
 }
 var RAW_OBJECT_FIELD_SPANS2 = /* @__PURE__ */ Symbol.for("tokki.rawObjectFieldSpans");
 var IS_FORM_URLENCODED_BODY2 = /* @__PURE__ */ Symbol.for("tokki.isFormUrlencodedBody");
+function exceedsMaxJsonDepth(text, maxDepth = 64) {
+  let depth = 0;
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 34) {
+      i++;
+      while (i < len) {
+        const sc = text.charCodeAt(i);
+        if (sc === 92) {
+          i += 2;
+          continue;
+        }
+        if (sc === 34) break;
+        i++;
+      }
+      continue;
+    }
+    if (c === 123 || c === 91) {
+      depth++;
+      if (depth > maxDepth) return true;
+    } else if (c === 125 || c === 93) {
+      if (depth > 0) depth--;
+    }
+  }
+  return false;
+}
 function inspectRootJsonObject(text) {
   const firstSlice = /* @__PURE__ */ new Map();
   const duplicateValues = /* @__PURE__ */ new Map();
@@ -719988,7 +720117,9 @@ function inspectRootJsonObject(text) {
   let rootPropCount = 0;
   let protoPayloadChars = 0;
   let structuralWsChars = 0;
-  let maxKnownPrimaryRawChars = 0;
+  let messageRawChars = 0;
+  let widgetIdRawChars = 0;
+  let accessTokenRawChars = 0;
   let maxKnownAuxRawChars = 0;
   let unknownRawChars = 0;
   const len = text.length;
@@ -720023,7 +720154,9 @@ function inspectRootJsonObject(text) {
       rootPropCount: 0,
       protoPayloadChars: 0,
       structuralWsChars,
-      maxKnownPrimaryRawChars: 0,
+      messageRawChars: 0,
+      widgetIdRawChars: 0,
+      accessTokenRawChars: 0,
       maxKnownAuxRawChars: 0,
       unknownRawChars: 0,
       duplicateValues,
@@ -720100,9 +720233,17 @@ function inspectRootJsonObject(text) {
     }
     if (keyName === "__proto__" || keyName === "constructor" || keyName === "prototype") {
       protoPayloadChars += keyEnd - keyStart + rawValSpan;
-    } else if (keyName === "message" || keyName === "widgetId" || keyName === "accessToken") {
-      if (rawValSpan > maxKnownPrimaryRawChars) {
-        maxKnownPrimaryRawChars = rawValSpan;
+    } else if (keyName === "message") {
+      if (rawValSpan > messageRawChars) {
+        messageRawChars = rawValSpan;
+      }
+    } else if (keyName === "widgetId") {
+      if (rawValSpan > widgetIdRawChars) {
+        widgetIdRawChars = rawValSpan;
+      }
+    } else if (keyName === "accessToken") {
+      if (rawValSpan > accessTokenRawChars) {
+        accessTokenRawChars = rawValSpan;
       }
     } else if (keyName === "threadId" || keyName === "browserInfo" || keyName === "search") {
       if (rawValSpan > maxKnownAuxRawChars) {
@@ -720135,7 +720276,9 @@ function inspectRootJsonObject(text) {
     rootPropCount,
     protoPayloadChars,
     structuralWsChars,
-    maxKnownPrimaryRawChars,
+    messageRawChars,
+    widgetIdRawChars,
+    accessTokenRawChars,
     maxKnownAuxRawChars,
     unknownRawChars,
     duplicateValues,
@@ -720163,6 +720306,14 @@ var createApp = async (serverless = false) => {
       }
     };
     applyCorsHeaders();
+    if (request.url && request.url.length > 8192 && request.method !== "OPTIONS") {
+      set.status = 413;
+      applyCorsHeaders();
+      return {
+        success: false,
+        error: "Payload Too Large: request URI exceeds 8KB limit"
+      };
+    }
     let pathname = "/";
     try {
       const url = new URL(request.url, "http://localhost");
@@ -720433,7 +720584,7 @@ var createApp = async (serverless = false) => {
         request,
         isPublicWidgetMp ? 16384 : MAX_REQUEST_BODY_SIZE
       );
-      if (mpText.length > 0 && isPublicWidgetMp) {
+      if (mpText.length > 0) {
         return mpText;
       }
       return {};
@@ -720457,7 +720608,10 @@ var createApp = async (serverless = false) => {
       if (reqPath === "/v2/widget/view" && text.length > 4e3) {
         throw new Error("PAYLOAD_TOO_LARGE");
       }
-      if (reqPath === "/v2/widget/create-thread" && text.length > 6e3) {
+      if (reqPath === "/v2/widget/create-thread" && text.length > 4500) {
+        throw new Error("PAYLOAD_TOO_LARGE");
+      }
+      if (exceedsMaxJsonDepth(text, 64)) {
         throw new Error("PAYLOAD_TOO_LARGE");
       }
       let parsed;
@@ -720479,12 +720633,12 @@ var createApp = async (serverless = false) => {
           throw new Error("PAYLOAD_TOO_LARGE");
         }
         if (parsed === null) {
+          if (reqPath === "/v2/admin/db/migrate") {
+            return "null";
+          }
           return {};
         }
-        if (isWidgetPublicRoute) {
-          return parsed;
-        }
-        return {};
+        return parsed;
       }
       const protoLimit = reqPath === "/v2/ask" ? 4e3 : 2e3;
       if (Object.prototype.hasOwnProperty.call(parsed, "__proto__")) {
@@ -720507,17 +720661,21 @@ var createApp = async (serverless = false) => {
           rootPropCount,
           protoPayloadChars,
           structuralWsChars,
-          maxKnownPrimaryRawChars,
+          messageRawChars,
+          widgetIdRawChars,
+          accessTokenRawChars,
           maxKnownAuxRawChars,
           unknownRawChars,
           duplicateValues,
           objectFieldSpans
         } = inspectRootJsonObject(text);
         const maxRootProps = reqPath === "/v2/ask" ? 32 : 12;
-        const primaryRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16e3;
+        const messageRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16e3;
+        const widgetIdRawLimit = reqPath === "/v2/widget/view" ? 2500 : 4200;
+        const accessTokenRawLimit = reqPath === "/v2/widget/view" ? 2500 : 8e3;
         const auxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 6e3;
         const askMsgHandlesLimit = reqPath === "/v2/ask" && typeof parsed.message === "string" && parsed.message.length > 4e3;
-        if (rootPropCount > maxRootProps || protoPayloadChars > protoLimit || structuralWsChars > 2e3 || !askMsgHandlesLimit && maxKnownPrimaryRawChars > primaryRawLimit || maxKnownAuxRawChars > auxRawLimit || reqPath !== "/v2/ask" && unknownRawChars > auxRawLimit) {
+        if (rootPropCount > maxRootProps || protoPayloadChars > protoLimit || structuralWsChars > 2e3 || widgetIdRawChars > widgetIdRawLimit || accessTokenRawChars > accessTokenRawLimit || !askMsgHandlesLimit && messageRawChars > messageRawLimit || maxKnownAuxRawChars > auxRawLimit || reqPath !== "/v2/ask" && unknownRawChars > auxRawLimit) {
           throw new Error("PAYLOAD_TOO_LARGE");
         }
         for (const spanKey of Object.keys(objectFieldSpans)) {
@@ -720793,6 +720951,13 @@ var toWebRequest = (req, res) => {
     req.headers["x-forwarded-proto"]
   );
   const baseOrigin = `${protocol}://${host}`;
+  if (typeof req.url === "string" && req.url.length > 8192) {
+    const uriTooLongErr = new Error(
+      "Payload Too Large: request URI exceeds 8KB limit"
+    );
+    uriTooLongErr.statusCode = 413;
+    throw uriTooLongErr;
+  }
   const safePath = sanitizeRequestPath(req.url, baseOrigin);
   const url = `${baseOrigin}${safePath}`;
   const headers = new Headers();
@@ -720899,9 +721064,10 @@ var writeWebResponse = async (res, webRes, signal) => {
     res.end();
     return;
   }
+  const onResError = () => {
+  };
   if (typeof res.on === "function") {
-    res.on("error", () => {
-    });
+    res.on("error", onResError);
   }
   const reader = webRes.body.getReader();
   const onClose = () => {
@@ -720969,6 +721135,7 @@ var writeWebResponse = async (res, webRes, signal) => {
     });
     if (typeof res.off === "function") {
       res.off("close", onClose);
+      res.off("error", onResError);
     }
   }
 };

@@ -343,6 +343,8 @@ export class UpstashRedisKeyStore implements IKeyStore {
     }
 
     let l1CanaryGraduatedOnRelease = false;
+    const hadPendingCanaryGrad =
+      statusCode === 200 && this.pendingCanaryGraduations.get(keyId) === leaseToken;
     try {
       if (wasFailOpenLease && statusCode === 200) {
         l1CanaryGraduatedOnRelease = await this.memoryFallback.acknowledgeHandshake(
@@ -350,6 +352,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
           leaseToken
         );
       }
+      const allowFailOpenGrad = l1CanaryGraduatedOnRelease || hadPendingCanaryGrad;
       const safeStatus =
         typeof statusCode === 'number' && Number.isFinite(statusCode)
           ? Math.trunc(statusCode)
@@ -366,13 +369,14 @@ export class UpstashRedisKeyStore implements IKeyStore {
           safeStatus,
           safeCooldown,
           sliceWellFormedUtf16(errMsg, 200),
-          l1CanaryGraduatedOnRelease ? '1' : '0',
+          allowFailOpenGrad ? '1' : '0',
         ]
       );
       this.recordSuccess();
-      if (l1CanaryGraduatedOnRelease) {
+      if (allowFailOpenGrad) {
         this.pendingCanaryGraduations.delete(keyId);
       }
+      clearPendingGraduationOnError();
       const remSet = this.pendingLeaseRemovals.get(keyId);
       if (remSet) {
         remSet.delete(leaseToken);
@@ -386,6 +390,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
       const preState = (await this.memoryFallback.getAllStates()).find((s) => s.id === keyId);
       const wasL1Canary =
         l1CanaryGraduatedOnRelease ||
+        hadPendingCanaryGrad ||
         (statusCode === 200 &&
           preState?.status === 'WARMUP' &&
           preState.canaryToken === leaseToken);

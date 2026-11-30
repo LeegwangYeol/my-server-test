@@ -203,7 +203,7 @@ export function extractRetryAfterMs(err: unknown): number | undefined {
   }
   if (typeof rawHeader === "string") {
     const trimmed = rawHeader.trim();
-    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(trimmed)) {
       const sec = parseFloat(trimmed);
       if (!isNaN(sec) && Number.isFinite(sec) && sec > 0) {
         if (sec > 1_000_000_000) {
@@ -212,11 +212,36 @@ export function extractRetryAfterMs(err: unknown): number | undefined {
         }
         return Math.ceil(sec * 1000);
       }
+      return undefined;
+    }
+    // Reject non-RFC-9110 numeric/dotted strings (e.g. "-1", "12.31.2099") so V8/JSC Date.parse quirks cannot return multi-year delays
+    if (
+      !Number.isNaN(Number(trimmed)) ||
+      /^[\d.+-]+$/.test(trimmed) ||
+      !(/[a-zA-Z]{3}/.test(trimmed) || /^\d{4}-\d{2}-\d{2}[T\s]/i.test(trimmed))
+    ) {
+      return undefined;
     }
     const timestamp = Date.parse(trimmed);
     if (!isNaN(timestamp) && Number.isFinite(timestamp)) {
-      const delta = timestamp - Date.now();
-      return delta > 0 ? Math.ceil(delta) : undefined;
+      const rawDateHdr =
+        anyErr.headers?.get?.("date") ??
+        anyErr.headers?.get?.("Date") ??
+        anyErr.headers?.["date"] ??
+        anyErr.headers?.["Date"] ??
+        anyErr.response?.headers?.get?.("date") ??
+        anyErr.response?.headers?.get?.("Date") ??
+        anyErr.response?.headers?.["date"] ??
+        anyErr.response?.headers?.["Date"];
+      let skew = 0;
+      if (typeof rawDateHdr === "string") {
+        const parsedServerDate = Date.parse(rawDateHdr);
+        if (!Number.isNaN(parsedServerDate)) {
+          skew = parsedServerDate - Date.now();
+        }
+      }
+      const delta = timestamp - (Date.now() + skew);
+      return delta > 0 ? Math.min(3_600_000, Math.ceil(delta)) : undefined;
     }
   }
   return undefined;

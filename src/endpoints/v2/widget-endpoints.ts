@@ -442,7 +442,10 @@ export const v2WidgetEndpoints = async (app: any) => {
         try {
           threadId = await createThread(widgetId);
         } catch (err) {
-          console.error("[v2/widget/create-thread] createThread failed:", err);
+          console.error(
+            "[v2/widget/create-thread] createThread failed:",
+            redactUpstreamLlmError(err instanceof Error ? err.message : String(err)),
+          );
           set.status = 500;
           return { success: false, error: "Failed to create thread" };
         }
@@ -808,11 +811,11 @@ export const v2WidgetEndpoints = async (app: any) => {
           persistedUser = appendRes !== false;
         }
 
-        // Optimization: skip redundant DB SELECT RTT on brand-new threads when
-        // user turn succeeded and fallback queue is empty; otherwise fetch bounded window.
+        // Optimization: skip redundant DB SELECT RTT on brand-new threads
+        // (guaranteed zero prior DB rows even when dbFallbackQueue holds pending turns).
         const rawHistory = !threadId
           ? []
-          : createdFreshThread && persistedUser && dbFallbackQueue.size === 0
+          : createdFreshThread && persistedUser
             ? [
                 {
                   id: 1,
@@ -938,6 +941,15 @@ export const v2WidgetEndpoints = async (app: any) => {
           const fallback = pickReply(userMessage);
           const stream = new ReadableStream({
             async start(controller) {
+              const enqueueSafe = (chunk: Uint8Array): boolean => {
+                try {
+                  controller.enqueue(chunk);
+                  return true;
+                } catch {
+                  abortController.abort();
+                  return false;
+                }
+              };
               try {
                 for (const tk of chunkText(fallback)) {
                   if (abortController.signal.aborted) break;
@@ -946,7 +958,7 @@ export const v2WidgetEndpoints = async (app: any) => {
                     .replace(/ /g, "%20")
                     .replace(/\n/g, "%0a")
                     .replace(/\r/g, "%0d");
-                  controller.enqueue(enc.encode(`data: ${safe}\n\n`));
+                  if (!enqueueSafe(enc.encode(`data: ${safe}\n\n`))) break;
                   await sleep(40);
                 }
               } finally {
@@ -959,12 +971,12 @@ export const v2WidgetEndpoints = async (app: any) => {
                   }
                 }
                 if (!abortController.signal.aborted) {
-                  controller.enqueue(enc.encode(`data: [DONE]\n\n`));
-                  try {
-                    controller.close();
-                  } catch {
-                    /* already closed */
-                  }
+                  enqueueSafe(enc.encode(`data: [DONE]\n\n`));
+                }
+                try {
+                  controller.close();
+                } catch {
+                  /* already closed or cancelled */
                 }
               }
             },
@@ -1107,7 +1119,11 @@ export const v2WidgetEndpoints = async (app: any) => {
               .replace(/ /g, "%20")
               .replace(/\n/g, "%0a")
               .replace(/\r/g, "%0d");
-            controller.enqueue(enc.encode(`data: ${safe}\n\n`));
+            try {
+              controller.enqueue(enc.encode(`data: ${safe}\n\n`));
+            } catch {
+              abortController.abort();
+            }
           };
 
           const MAX_ASSISTANT_RESPONSE_CHARS = 100_000;
@@ -1155,12 +1171,16 @@ export const v2WidgetEndpoints = async (app: any) => {
                   }
                 }
                 if (!abortController.signal.aborted) {
-                  controller.enqueue(enc.encode(`data: [DONE]\n\n`));
                   try {
-                    controller.close();
+                    controller.enqueue(enc.encode(`data: [DONE]\n\n`));
                   } catch {
-                    /* already closed */
+                    /* stream already closed */
                   }
+                }
+                try {
+                  controller.close();
+                } catch {
+                  /* already closed or cancelled */
                 }
               }
             },
@@ -1486,6 +1506,29 @@ export const v2WidgetEndpoints = async (app: any) => {
         const deny = requireAdmin(headers, set);
         if (deny) return deny;
 
+        if (body !== undefined) {
+          if (body === null || typeof body !== "object" || Array.isArray(body)) {
+            set.status = 400;
+            return { success: false, error: "request body must be a JSON object" };
+          }
+          const unknownKeys = Object.keys(body).filter((k) => k !== "dryRun");
+          if (unknownKeys.length > 0) {
+            set.status = 400;
+            return {
+              success: false,
+              error: `unknown field '${unknownKeys[0]}' in /v2/admin/db/migrate (use 'dryRun')`,
+            };
+          }
+          if (
+            body.dryRun !== undefined &&
+            body.dryRun !== null &&
+            typeof body.dryRun !== "boolean"
+          ) {
+            set.status = 400;
+            return { success: false, error: "dryRun must be a boolean" };
+          }
+        }
+
         try {
           // Read history (with single bounded retry on transient 429)
           let appliedRows: any = null;
@@ -1570,9 +1613,7 @@ export const v2WidgetEndpoints = async (app: any) => {
         }
       },
       {
-        body: t.Optional(
-          t.Object({ dryRun: t.Optional(t.Union([t.Boolean(), t.Null()])) }),
-        ),
+        body: t.Optional(t.Any()),
         detail: {
           tags: ["API"],
           description: "Auto-apply pending Supabase migrations",

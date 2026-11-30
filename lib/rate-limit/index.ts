@@ -9,6 +9,8 @@
  * Supports test exemption: bypasses in test mode unless x-test-rate-limit: "true" is provided.
  */
 
+import net from "node:net";
+
 export interface RateLimitResult {
   allowed: boolean;
   limit: number;
@@ -251,8 +253,52 @@ export function resolvePolicy(pathname: string, method: string = "GET"): RouteLi
   return ROUTE_POLICIES.default;
 }
 
+function canonicalizeIpv6ForRateLimit(rawCandidate: string): string {
+  let addrPart = rawCandidate;
+  let zonePart = "";
+  const pctIdx = rawCandidate.indexOf("%");
+  if (pctIdx !== -1) {
+    addrPart = rawCandidate.slice(0, pctIdx);
+    zonePart = rawCandidate.slice(pctIdx + 1);
+    if (!zonePart || zonePart.length > 32 || !/^[a-zA-Z0-9._-]+$/.test(zonePart)) {
+      return "127.0.0.1";
+    }
+  }
+
+  if (!addrPart || !net.isIPv6(addrPart)) {
+    return "127.0.0.1";
+  }
+
+  const hasDottedIpv4Tail = /\d+\.\d+\.\d+\.\d+$/.test(addrPart);
+  try {
+    const canonical = new URL(`http://[${addrPart}]/`).hostname
+      .slice(1, -1)
+      .toLowerCase();
+    if (!canonical) return "127.0.0.1";
+
+    let formatted = canonical;
+    if (hasDottedIpv4Tail) {
+      const mappedHex = canonical.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+      if (mappedHex) {
+        const hi = Number.parseInt(mappedHex[1], 16);
+        const lo = Number.parseInt(mappedHex[2], 16);
+        formatted = `::ffff:${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      }
+    }
+
+    // RFC 4007: Zone identifiers are only meaningful on link-local (fe80::/10) or local multicast scopes;
+    // strip zone IDs on global unicast addresses so [2001:db8::1%z1]..[%zN] cannot bypass rate limits.
+    const isScopedLocal = /^fe[89ab][0-9a-f]:/.test(formatted) || /^ff0[12]:/.test(formatted);
+    return zonePart && isScopedLocal ? `${formatted}%${zonePart}` : formatted;
+  } catch {
+    return "127.0.0.1";
+  }
+}
+
 /**
- * Sanitizes and normalizes an IP string (strips quotes, ports, brackets, and whitespace).
+ * Sanitizes and normalizes an IP string (strips quotes, ports, brackets, and whitespace),
+ * canonicalizing IPv6 representations (RFC 5952) and rejecting malformed non-IP tokens
+ * so spoofed headers cannot multiply IPv6 quotas or poison the bounded LRU limiter cache.
  */
 export function normalizeIp(raw: string): string {
   let ip = (raw || "").trim();
@@ -265,17 +311,17 @@ export function normalizeIp(raw: string): string {
   // Bracketed IPv6/IPv4-mapped with optional port: [2001:db8::1]:8080 or [::ffff:192.168.1.1]:8080 or [fe80::1%eth0]:8080
   const bracketMatch = ip.match(/^\[([a-zA-Z0-9:.%_\-]+)\](?::\d+)?$/);
   if (bracketMatch) {
-    return bracketMatch[1].toLowerCase();
+    return canonicalizeIpv6ForRateLimit(bracketMatch[1]);
   }
 
   // IPv4 with port: 1.2.3.4:8080
   const ipv4PortMatch = ip.match(/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d+$/);
   if (ipv4PortMatch) {
-    return ipv4PortMatch[1];
+    return net.isIPv4(ipv4PortMatch[1]) ? ipv4PortMatch[1] : "127.0.0.1";
   }
 
   // Pure IPv4
-  if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)) {
+  if (net.isIPv4(ip)) {
     return ip;
   }
 
@@ -284,12 +330,12 @@ export function normalizeIp(raw: string): string {
     // If IPv4-mapped with trailing port without brackets, e.g. ::ffff:192.168.1.1:8080
     const mappedPortMatch = ip.match(/^((?:[a-fA-F0-9:]+:)?\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d+$/);
     if (mappedPortMatch) {
-      return mappedPortMatch[1].toLowerCase();
+      return canonicalizeIpv6ForRateLimit(mappedPortMatch[1]);
     }
-    return ip.toLowerCase();
+    return canonicalizeIpv6ForRateLimit(ip);
   }
 
-  return ip;
+  return "127.0.0.1";
 }
 
 /**
