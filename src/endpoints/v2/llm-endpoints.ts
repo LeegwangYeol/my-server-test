@@ -645,10 +645,26 @@ export const v2LlmEndpoints = async (app: any) => {
           const message = redactUpstreamLlmError(rawMessage);
 
           if (
+            !request?.signal?.aborted &&
+            (llmDeadline.isTimedOut() ||
+              err?.code === "DEADLINE_TIMEOUT" ||
+              err?.statusCode === 504 ||
+              err?.name === "TimeoutError" ||
+              rawMessage.includes("STREAM_TIMEOUT"))
+          ) {
+            console.error("[v2/admin/llm/generate] timed out:", message);
+            set.status = 504;
+            return {
+              success: false,
+              error: message || `LLM generation timed out after ${llmTimeoutMs}ms`,
+            };
+          }
+
+          if (
             request?.signal?.aborted ||
             err?.statusCode === 499 ||
             err?.code === "CLIENT_ABORTED" ||
-            (!llmDeadline.isTimedOut() && err?.name === "AbortError")
+            err?.name === "AbortError"
           ) {
             set.status = 499;
             return { success: false, error: "Client aborted request." };

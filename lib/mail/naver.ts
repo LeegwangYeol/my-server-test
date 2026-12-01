@@ -267,7 +267,10 @@ export async function sendNaverMail(
     resetTransporterCache();
     const rawMsg = err instanceof Error ? err.message : String(err);
     const safeLogMsg = rawMsg
-      .replace(/(\bhttps?:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2")
+      .replace(
+        /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
+        "$1[REDACTED]$2",
+      )
       .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]")
       .slice(0, 300);
     console.error("[lib/mail/naver] sendNaverMail error:", safeLogMsg);

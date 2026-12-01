@@ -486,6 +486,14 @@ export function extractChoiceText(content: unknown): string | undefined {
   return undefined;
 }
 
+function isRfcOrIsoDateHeader(v: string): boolean {
+  return (
+    Number.isNaN(Number(v)) &&
+    !/^[\d.+-]+$/.test(v) &&
+    (/[a-zA-Z]{3}/.test(v) || /^\d{4}-\d{2}-\d{2}[T\s]/i.test(v))
+  );
+}
+
 function parseExactRetryAfterSec(
   header: string | null,
   dateHeader?: string | null,
@@ -500,7 +508,7 @@ function parseExactRetryAfterSec(
     }
     return undefined;
   }
-  if (!Number.isNaN(Number(v))) return undefined;
+  if (!isRfcOrIsoDateHeader(v)) return undefined;
   const at = Date.parse(v);
   if (!Number.isNaN(at)) {
     let skew = 0;
@@ -515,6 +523,7 @@ function parseExactRetryAfterSec(
 }
 
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const MAX_RETRY_AFTER_HEADER_MS = 3_600_000;
 
 /** 0.5s → 1s → 2s … (2s 에서 정지), ±20% 지터. */
 export function backoffMs(attempt: number): number {
@@ -539,17 +548,17 @@ export function parseRetryAfterMs(
   if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(v)) {
     const sec = parseFloat(v);
     if (!Number.isNaN(sec) && Number.isFinite(sec) && sec >= 0) {
-      const baseMs = sec * 1000;
+      const baseMs = Math.min(MAX_RETRY_AFTER_HEADER_MS, sec * 1000);
       if (baseMs === 0) return 0;
       // ±20% 랜덤 지터 (0.8 ~ 1.2 배)
       const jitter = 0.8 + Math.random() * 0.4;
-      return Math.max(0, Math.round(baseMs * jitter));
+      return Math.min(MAX_RETRY_AFTER_HEADER_MS, Math.max(0, Math.round(baseMs * jitter)));
     }
     return undefined;
   }
 
-  // 음수 또는 순수 숫자형식(예: "-1", "123.456.789")은 HTTP-date 로 취급하지 않음
-  if (!Number.isNaN(Number(v))) {
+  // 음수 또는 순수 숫자/점 표기(예: "-1", "12.31.2099")는 HTTP-date 로 취급하지 않음
+  if (!isRfcOrIsoDateHeader(v)) {
     return undefined;
   }
 
@@ -563,11 +572,11 @@ export function parseRetryAfterMs(
         skew = serverTime - Date.now();
       }
     }
-    const diff = at - (Date.now() + skew);
+    const diff = Math.min(MAX_RETRY_AFTER_HEADER_MS, at - (Date.now() + skew));
     if (diff <= 0) return 0;
     // ±20% 랜덤 지터 (0.8 ~ 1.2 배)
     const jitter = 0.8 + Math.random() * 0.4;
-    return Math.max(0, Math.round(diff * jitter));
+    return Math.min(MAX_RETRY_AFTER_HEADER_MS, Math.max(0, Math.round(diff * jitter)));
   }
 
   return undefined;

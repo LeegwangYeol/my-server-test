@@ -222,6 +222,7 @@ local status = tonumber(ARGV[2]) or 0
 local cooldown_ms = tonumber(ARGV[3]) or 0
 local err_msg = ARGV[4] or ""
 local allow_failopen_grad = ARGV[5] == "1"
+local min_consec_count = tonumber(ARGV[6]) or 0
 
 local leases_zset = "openrouter:key:" .. key_id .. ":leases"
 
@@ -265,7 +266,10 @@ elseif status == 429 then
     -- CRITICAL SAFETY GUARD: NEVER overwrite permanent EXHAUSTED with temporary RATE_LIMITED!
     if current_state ~= 'EXHAUSTED' and current_state ~= 'DISABLED' then
         local safe_cd = cooldown_ms >= 1000 and cooldown_ms or 1000
-        redis.call('HINCRBY', hash, 'consecutive_429s', 1)
+        local new_c429 = redis.call('HINCRBY', hash, 'consecutive_429s', 1)
+        if min_consec_count > new_c429 then
+            redis.call('HSET', hash, 'consecutive_429s', min_consec_count)
+        end
         redis.call('HSET', hash, 'state', 'RATE_LIMITED')
         redis.call('HSET', hash, 'cooldown_until', now + safe_cd)
         redis.call('HSET', hash, 'last_error_code', 429)
@@ -322,10 +326,17 @@ elseif status >= 500 or (status == 0 and cooldown_ms > 0) or status == 408 then
     -- Transient network drop, timeout, or upstream 5xx (never overwrite EXHAUSTED/DISABLED)
     if current_state ~= 'EXHAUSTED' and current_state ~= 'DISABLED' then
         local fails = redis.call('HINCRBY', hash, 'consecutive_failures', 1)
+        if min_consec_count > fails then
+            fails = min_consec_count
+            redis.call('HSET', hash, 'consecutive_failures', fails)
+        end
         local backoff_ms = cooldown_ms > 0 and cooldown_ms or 2500
-        if current_state == 'WARMUP' or (fails >= 3 and current_state == 'ACTIVE') then
+        local prev_cd = tonumber(redis.call('HGET', hash, 'cooldown_until')) or 0
+        if current_state == 'WARMUP' or (fails >= 3 and (current_state == 'ACTIVE' or current_state == 'TRANSIENT_BACKOFF' or (current_state == 'RATE_LIMITED' and now >= prev_cd))) then
             redis.call('HSET', hash, 'state', 'TRANSIENT_BACKOFF')
-            redis.call('HSET', hash, 'cooldown_until', now + backoff_ms)
+            local next_cd = now + backoff_ms
+            if prev_cd > next_cd then next_cd = prev_cd end
+            redis.call('HSET', hash, 'cooldown_until', next_cd)
             redis.call('HDEL', hash, 'canary_token')
         end
         redis.call('HSET', hash, 'last_error_code', status)

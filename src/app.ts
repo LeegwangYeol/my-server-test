@@ -219,7 +219,10 @@ function exceedsMaxJsonDepth(text: string, maxDepth = 64): boolean {
   return false;
 }
 
-function inspectRootJsonObject(text: string): {
+function inspectRootJsonObject(
+  text: string,
+  reqPath = "/v2/ask",
+): {
   rootPropCount: number;
   protoPayloadChars: number;
   structuralWsChars: number;
@@ -231,6 +234,8 @@ function inspectRootJsonObject(text: string): {
   duplicateValues: Map<string, unknown[]>;
   objectFieldSpans: Record<string, number>;
 } {
+  const isAsk = reqPath === "/v2/ask";
+  const isView = reqPath === "/v2/widget/view";
   const firstSlice = new Map<string, [number, number]>();
   const duplicateValues = new Map<string, unknown[]>();
   const objectFieldSpans: Record<string, number> = Object.create(null);
@@ -367,22 +372,24 @@ function inspectRootJsonObject(text: string): {
       keyName === "prototype"
     ) {
       protoPayloadChars += keyEnd - keyStart + rawValSpan;
-    } else if (keyName === "message") {
-      if (rawValSpan > messageRawChars) {
-        messageRawChars = rawValSpan;
-      }
     } else if (keyName === "widgetId") {
       if (rawValSpan > widgetIdRawChars) {
         widgetIdRawChars = rawValSpan;
       }
-    } else if (keyName === "accessToken") {
+    } else if (isAsk && keyName === "message") {
+      if (rawValSpan > messageRawChars) {
+        messageRawChars = rawValSpan;
+      }
+    } else if (isAsk && keyName === "accessToken") {
       if (rawValSpan > accessTokenRawChars) {
         accessTokenRawChars = rawValSpan;
       }
     } else if (
-      keyName === "threadId" ||
-      keyName === "browserInfo" ||
-      keyName === "search"
+      (isView && keyName === "threadId") ||
+      (isAsk &&
+        (keyName === "threadId" ||
+          keyName === "browserInfo" ||
+          keyName === "search"))
     ) {
       if (rawValSpan > maxKnownAuxRawChars) {
         maxKnownAuxRawChars = rawValSpan;
@@ -453,11 +460,7 @@ export const createApp = async (serverless = false) => {
       // Attach validated CORS headers for all legitimate cross-origin requests
       applyCorsHeaders();
 
-      if (
-        request.url &&
-        request.url.length > 8192 &&
-        request.method !== "OPTIONS"
-      ) {
+      if (request.url && request.url.length > 8192) {
         set.status = 413;
         applyCorsHeaders();
         return {
@@ -482,10 +485,7 @@ export const createApp = async (serverless = false) => {
       const contentLength = request.headers.get("content-length");
       if (contentLength !== null) {
         const limit = isUpload ? MAX_UPLOAD_BODY_SIZE : MAX_REQUEST_BODY_SIZE;
-        const parts = contentLength
-          .split(",")
-          .map((s) => s.trim())
-          .filter((s) => s.length > 0);
+        const parts = contentLength.split(",").map((s) => s.trim());
         if (parts.length === 0 || parts.some((p) => !/^\d+$/.test(p))) {
           set.status = 400;
           applyCorsHeaders();
@@ -892,12 +892,13 @@ export const createApp = async (serverless = false) => {
             unknownRawChars,
             duplicateValues,
             objectFieldSpans,
-          } = inspectRootJsonObject(text);
+          } = inspectRootJsonObject(text, reqPath);
           const maxRootProps = reqPath === "/v2/ask" ? 32 : 12;
           const messageRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16_000;
           const widgetIdRawLimit = reqPath === "/v2/widget/view" ? 2500 : 4_200;
           const accessTokenRawLimit = reqPath === "/v2/widget/view" ? 2500 : 8_000;
           const auxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 6_000;
+          const unknownRawLimit = 2_100;
           const askMsgHandlesLimit =
             reqPath === "/v2/ask" &&
             typeof (parsed as Record<string, unknown>).message === "string" &&
@@ -910,7 +911,7 @@ export const createApp = async (serverless = false) => {
             accessTokenRawChars > accessTokenRawLimit ||
             (!askMsgHandlesLimit && messageRawChars > messageRawLimit) ||
             maxKnownAuxRawChars > auxRawLimit ||
-            (reqPath !== "/v2/ask" && unknownRawChars > auxRawLimit)
+            (reqPath !== "/v2/ask" && unknownRawChars > unknownRawLimit)
           ) {
             throw new Error("PAYLOAD_TOO_LARGE");
           }

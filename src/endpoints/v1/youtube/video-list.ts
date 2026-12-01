@@ -97,10 +97,15 @@ export const v1VideoList = (app: any) => {
         });
 
         // 핸들을 기준으로 채널 업로드 플레이리스트 ID 가져오기 (불변 ID이므로 10분 LRU 캐시 적용해 페이지네이션 N+1 호출 제거)
-        const normalizedHandleKey = (
-          handle.startsWith("@") ? handle : `@${handle}`
-        ).toLowerCase();
-        let uploadsPlaylistId = getCachedUploadsPlaylistId(normalizedHandleKey);
+        const isHandleFormat = handle.startsWith("@");
+        const lookupCacheKey = isHandleFormat
+          ? handle.toLowerCase()
+          : `bare:${handle.toLowerCase()}`;
+        let uploadsPlaylistId =
+          getCachedUploadsPlaylistId(lookupCacheKey) ??
+          (!isHandleFormat
+            ? getCachedUploadsPlaylistId(`@${handle.toLowerCase()}`)
+            : undefined);
 
         if (!uploadsPlaylistId) {
           const tokenDigest = crypto
@@ -108,12 +113,12 @@ export const v1VideoList = (app: any) => {
             .update(accessToken)
             .digest("hex")
             .slice(0, 24);
-          const inflightKey = `${normalizedHandleKey}\0${tokenDigest}`;
+          const inflightKey = `${lookupCacheKey}\0${tokenDigest}`;
           let lookupPromise = inflightUploadsLookups.get(inflightKey);
           if (!lookupPromise) {
             lookupPromise = (async () => {
-              const isHandleFormat = handle.startsWith("@");
               const handleArg = isHandleFormat ? handle : `@${handle}`;
+              let matchedViaHandle = true;
               let channelResponse = await executeYoutubeWithRetry(() =>
                 youtube.channels.list({
                   part: ["contentDetails"],
@@ -122,6 +127,7 @@ export const v1VideoList = (app: any) => {
               );
 
               if (!channelResponse.data.items?.length && !isHandleFormat) {
+                matchedViaHandle = false;
                 channelResponse = await executeYoutubeWithRetry(() =>
                   youtube.channels.list({
                     part: ["contentDetails"],
@@ -135,7 +141,10 @@ export const v1VideoList = (app: any) => {
                   ?.uploads ?? undefined;
 
               if (resolvedId) {
-                setCachedUploadsPlaylistId(normalizedHandleKey, resolvedId);
+                setCachedUploadsPlaylistId(lookupCacheKey, resolvedId);
+                if (!isHandleFormat && matchedViaHandle) {
+                  setCachedUploadsPlaylistId(handleArg.toLowerCase(), resolvedId);
+                }
               }
               return resolvedId;
             })().finally(() => {

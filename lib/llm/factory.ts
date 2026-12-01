@@ -347,7 +347,9 @@ export function createRotatingOrConfiguredProvider(): LLMProvider | null {
   const singleKey = process.env.LLM_API_KEY?.trim();
   if (!singleKey) return null;
 
-  const preset = PRESETS[providerName];
+  const preset = Object.prototype.hasOwnProperty.call(PRESETS, providerName)
+    ? PRESETS[providerName]
+    : undefined;
   if (!preset) {
     throw new Error(
       `[llm] unknown LLM_PROVIDER="${providerName}". ` +

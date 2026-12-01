@@ -7045,4 +7045,385 @@ describe("Adversarial Reviewer Verification Suite", () => {
       else process.env.PUSHBULLET_DEVICE_IDEN = prevPbIden;
     }
   });
+
+  it("2026-12-02 Hardening: server deadline TimeoutError 504 classification, 2-key 5xx FAILOVER_EXHAUSTED, Upstash fail-open TRANSIENT_BACKOFF/429 count sync, and route-aware escape-amplification 413 guards", async () => {
+    const origFetch = globalThis.fetch;
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+    const prevGenTimeout = process.env.LLM_GENERATE_TIMEOUT_MS;
+    const { resetCachedProviderForTesting, getKeyStore } = await import("../lib/llm/factory");
+    const { MemoryKeyStore } = await import("../lib/llm/key-manager/stores/memory");
+    const { UpstashRedisKeyStore } = await import("../lib/llm/key-manager/stores/upstash-redis");
+    const { executeWithResilientFailover } = await import("../lib/llm/key-manager/executor");
+
+    try {
+      process.env.ADMIN_TOKEN = "v94-admin-secret";
+      process.env.OPENROUTER_API_KEYS = JSON.stringify([
+        { id: "k-stall", apiKey: "sk-stall", tier: 0, weight: 10, maxConcurrency: 5 },
+      ]);
+      process.env.LLM_GENERATE_TIMEOUT_MS = "60";
+      resetCachedProviderForTesting();
+
+      // 1. Server deadline timeout on /v2/admin/llm/generate returns HTTP 504 (NOT 499) and penalizes stalled key into TRANSIENT_BACKOFF after 3 hangs
+      let stallPhase: "handshake" | "midstream" = "handshake";
+      globalThis.fetch = (async (_url: any, init: any) => {
+        if (stallPhase === "handshake") {
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () =>
+              reject(init.signal.reason || new Error("aborted")),
+            );
+          });
+        }
+        const stream = new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue(
+              new TextEncoder().encode(
+                'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
+              ),
+            );
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }) as any;
+
+      const app = await createApp(true);
+      const r1 = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "v94-admin-secret",
+          },
+          body: JSON.stringify({ prompt: "stall handshake" }),
+        }),
+      );
+      expect(r1.status).toBe(504);
+
+      stallPhase = "midstream";
+      const r2 = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "v94-admin-secret",
+          },
+          body: JSON.stringify({ prompt: "stall midstream" }),
+        }),
+      );
+      expect(r2.status).toBe(504);
+
+      const r3 = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "v94-admin-secret",
+          },
+          body: JSON.stringify({ prompt: "stall third" }),
+        }),
+      );
+      expect(r3.status).toBe(504);
+
+      const stallMetrics = await getKeyStore().getKeyMetrics("k-stall");
+      expect(stallMetrics.inFlightRequests).toBe(0);
+      expect(stallMetrics.consecutiveFailures).toBe(3);
+      expect(stallMetrics.state).toBe("TRANSIENT_BACKOFF");
+
+      // 2. 2-key pool with maxAttempts=3 failing on 502/503 throws FailoverExhaustedError (503), NOT AllKeysRateLimitedError (429)
+      const mem2 = new MemoryKeyStore();
+      const twoKeys = [
+        { id: "k-502", apiKey: "sk-502", tier: 0, weight: 10, maxConcurrency: 5 },
+        { id: "k-503", apiKey: "sk-503", tier: 1, weight: 10, maxConcurrency: 5 },
+      ];
+      await mem2.syncKeys(twoKeys);
+      let err5xx: any = null;
+      try {
+        await executeWithResilientFailover(
+          mem2,
+          new Map(twoKeys.map((k) => [k.id, k])),
+          async (apiKey) =>
+            new Response("Bad Gateway", { status: apiKey === "sk-502" ? 502 : 503 }),
+          3,
+        );
+      } catch (e) {
+        err5xx = e;
+      }
+      expect(err5xx?.code).toBe("FAILOVER_EXHAUSTED");
+      expect(err5xx?.statusCode).toBe(503);
+      expect(await mem2.getActiveLeaseCount("k-502")).toBe(0);
+      expect(await mem2.getActiveLeaseCount("k-503")).toBe(0);
+
+      // 3. UpstashRedisKeyStore fail-open 3x 503 TRANSIENT_BACKOFF & 3x 429 consecutive_429s reconcile into Redis on recovery
+      const redisEvalCalls: Array<{ keys: string[]; args: any[] }> = [];
+      let redisHealthy = true;
+      globalThis.fetch = (async (input: any, init: any) => {
+        const url = String(input);
+        if (!redisHealthy) {
+          throw new Error("Upstash unreachable");
+        }
+        if (url.endsWith("/pipeline")) {
+          const cmds = JSON.parse(String(init?.body ?? "[]"));
+          return new Response(JSON.stringify(cmds.map(() => ({ result: "OK" }))), {
+            status: 200,
+          });
+        }
+        if (url.endsWith("/eval")) {
+          const payload = JSON.parse(String(init?.body ?? "[]"));
+          const numKeys = Number(payload[1] ?? 0);
+          const keys = payload.slice(2, 2 + numKeys);
+          const args = payload.slice(2 + numKeys);
+          redisEvalCalls.push({ keys, args });
+          return new Response(JSON.stringify({ result: ["k-healthy", "k-healthy:1:tok"] }), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
+      }) as any;
+
+      const upstash = new UpstashRedisKeyStore("https://mock-upstash.local", "tok", {
+        breakerDurationMs: 40,
+      });
+      await upstash.syncKeys([
+        { id: "k-tb", apiKey: "sk-tb", tier: 0, weight: 10, maxConcurrency: 5 },
+        { id: "k-rl3", apiKey: "sk-rl3", tier: 0, weight: 10, maxConcurrency: 5 },
+        { id: "k-healthy", apiKey: "sk-ok", tier: 1, weight: 10, maxConcurrency: 5 },
+      ]);
+
+      // Trip storage circuit breaker (3 consecutive Redis failures)
+      redisHealthy = false;
+      for (let i = 0; i < 3; i++) {
+        const r = await upstash.reserveKey();
+        if (r) await upstash.releaseKey(r.keyId, r.leaseToken, 503, 15_000, "503 drop");
+      }
+      // Breaker is now open: accrue 3 consecutive 503s on k-tb & 3 consecutive 429s on k-rl3
+      for (let i = 0; i < 3; i++) {
+        const rTb = await upstash.reserveKey(["k-rl3", "k-healthy"]);
+        if (rTb) await upstash.releaseKey(rTb.keyId, rTb.leaseToken, 503, 15_000, "503 fail");
+      }
+      for (let i = 0; i < 3; i++) {
+        const rRl = await upstash.reserveKey(["k-tb", "k-healthy"]);
+        if (rRl) await upstash.releaseKey(rRl.keyId, rRl.leaseToken, 429, 20_000, "429 hit");
+      }
+
+      // Wait for breaker window to close and recover Redis
+      await new Promise((r) => setTimeout(r, 55));
+      redisHealthy = true;
+      redisEvalCalls.length = 0;
+      await upstash.reserveKey();
+
+      const tbSyncCall = redisEvalCalls.find(
+        (c) => c.keys[0] === "openrouter:key:k-tb" && String(c.args[0]).startsWith("reconcile:"),
+      );
+      expect(tbSyncCall).toBeDefined();
+      expect(Number(tbSyncCall?.args[5])).toBeGreaterThanOrEqual(3);
+
+      const rlSyncCall = redisEvalCalls.find(
+        (c) => c.keys[0] === "openrouter:key:k-rl3" && String(c.args[0]).startsWith("reconcile:"),
+      );
+      expect(rlSyncCall).toBeDefined();
+      expect(Number(rlSyncCall?.args[5])).toBeGreaterThanOrEqual(1);
+
+      // 4. Route-aware raw JSON scanner blocks \uXXXX escape-amplified cross-endpoint field smuggling with HTTP 413
+      const viewCrossEscape = `{"message":"${"\\u0041".repeat(400)}","accessToken":"${"\\u0041".repeat(250)}"}`;
+      const resViewCross = await app.handle(
+        new Request("http://localhost/v2/widget/view", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: viewCrossEscape,
+        }),
+      );
+      expect(resViewCross.status).toBe(413);
+
+      const ctCrossEscape = `{"widgetId":"unreg","accessToken":"${"\\u0041".repeat(700)}"}`;
+      const resCtCross = await app.handle(
+        new Request("http://localhost/v2/widget/create-thread", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: ctCrossEscape,
+        }),
+      );
+      expect(resCtCross.status).toBe(413);
+    } finally {
+      globalThis.fetch = origFetch;
+      resetCachedProviderForTesting();
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+      if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+      else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+      if (prevGenTimeout === undefined) delete process.env.LLM_GENERATE_TIMEOUT_MS;
+      else process.env.LLM_GENERATE_TIMEOUT_MS = prevGenTimeout;
+    }
+  });
+
+  it("VULN-94: LLM 429 cooldown math blocks 73-year Date.parse/epoch lockouts, video/list isolates forUsername vs @handle cache keys, and prototype/URI/DSN guards hold", async () => {
+    const { HealthAndCooldownEngine } = await import("../lib/llm/key-manager/engine");
+    const { parseRetryAfterMs } = await import("../lib/llm/openai-compatible");
+    const { createRotatingOrConfiguredProvider, resetCachedProviderForTesting } =
+      (await import("../lib/llm/factory?real-v94" as any)) as typeof import("../lib/llm/factory");
+    const { redactUpstreamLlmError } = await import(
+      "../src/endpoints/v2/widget-endpoints"
+    );
+    const { clearChannelUploadsCache } = await import(
+      "../src/endpoints/v1/youtube/video-list"
+    );
+    const { google } = await import("googleapis");
+
+    // 1. LLM 429 header cooldown math blocks V8/JSC "12.31.2099" 73-year lockouts, parseFloat prefixes, and 3,114-year epoch resets
+    const cdMalformedDate = HealthAndCooldownEngine.calculate429Cooldown(
+      { "retry-after": "12.31.2099" },
+      1,
+    );
+    expect(cdMalformedDate).toBeGreaterThanOrEqual(1000);
+    expect(cdMalformedDate).toBeLessThanOrEqual(4500);
+
+    const cdMalformedReset = HealthAndCooldownEngine.calculate429Cooldown(
+      { "x-ratelimit-reset": "12.31.2099" },
+      1,
+    );
+    expect(cdMalformedReset).toBeGreaterThanOrEqual(1000);
+    expect(cdMalformedReset).toBeLessThanOrEqual(4500);
+
+    const cdHugeEpoch = HealthAndCooldownEngine.calculate429Cooldown(
+      { "x-ratelimit-reset": "99999999999999" },
+      1,
+    );
+    expect(cdHugeEpoch).toBeLessThanOrEqual(
+      HealthAndCooldownEngine.MAX_HEADER_COOLDOWN_MS,
+    );
+
+    expect(parseRetryAfterMs("12.31.2099")).toBeUndefined();
+    expect(parseRetryAfterMs("-5")).toBeUndefined();
+    expect(parseRetryAfterMs("999999999")).toBeLessThanOrEqual(3_600_000);
+
+    // 2. DSN credential redaction covers smtps://, postgresql://, and rediss://
+    const scrubbedDsn = redactUpstreamLlmError(
+      "connect failed: smtps://naveruser:s3cr3tPass!@smtp.naver.com:465 & postgresql://postgres:dbPass123@db.supabase.co:5432/postgres & rediss://default:upstashTok99@us1.upstash.io:6379",
+      500,
+    );
+    expect(scrubbedDsn).not.toContain("s3cr3tPass!");
+    expect(scrubbedDsn).not.toContain("dbPass123");
+    expect(scrubbedDsn).not.toContain("upstashTok99");
+    expect(scrubbedDsn).toContain("smtps://naveruser:[REDACTED]@smtp.naver.com:465");
+    expect(scrubbedDsn).toContain("postgresql://postgres:[REDACTED]@db.supabase.co:5432");
+    expect(scrubbedDsn).toContain("rediss://default:[REDACTED]@us1.upstash.io:6379");
+
+    const origYoutube = google.youtube;
+    const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+    const prevLlmKey = process.env.LLM_API_KEY;
+    const prevProvider = process.env.LLM_PROVIDER;
+
+    try {
+      // 3. Prototype key "constructor" on LLM_PROVIDER throws clean unknown-provider error
+      delete process.env.OPENROUTER_API_KEYS;
+      process.env.LLM_API_KEY = "sk-test-proto";
+      process.env.LLM_PROVIDER = "constructor";
+      expect(() => createRotatingOrConfiguredProvider()).toThrow(
+        /unknown LLM_PROVIDER="constructor"/,
+      );
+
+      const app = await createApp(true);
+
+      // 4. Empty-comma Content-Length -> 400 and >8KB OPTIONS URI -> 413
+      const badClRes = await app.handle(
+        new Request("http://localhost/v1/healthz", {
+          method: "GET",
+          headers: { "content-length": "0, " },
+        }),
+      );
+      expect(badClRes.status).toBe(400);
+
+      const optUriBomb = await app.handle(
+        new Request(`http://localhost/v2/ask?pad=${"X".repeat(8300)}`, {
+          method: "OPTIONS",
+          headers: { origin: "https://tokki.app" },
+        }),
+      );
+      expect(optUriBomb.status).toBe(413);
+
+      // 5. /v1/youtube/video/list isolates legacy forUsername fallback cache from explicit @handle lookups
+      clearChannelUploadsCache();
+      let forHandleCalls = 0;
+      let forUsernameCalls = 0;
+      (google as any).youtube = () => ({
+        channels: {
+          list: async (params: any) => {
+            if (params.forHandle) {
+              forHandleCalls++;
+              return { data: { items: [] } };
+            }
+            if (params.forUsername === "legacychan") {
+              forUsernameCalls++;
+              return {
+                data: {
+                  items: [
+                    {
+                      contentDetails: {
+                        relatedPlaylists: { uploads: "UU_LEGACY_ONLY" },
+                      },
+                    },
+                  ],
+                },
+              };
+            }
+            return { data: { items: [] } };
+          },
+        },
+        playlistItems: {
+          list: async (params: any) => ({
+            data: {
+              items: [{ id: params.playlistId }],
+              pageInfo: { totalResults: 1, resultsPerPage: 50 },
+            },
+          }),
+        },
+      });
+
+      const bareRes1 = await app.handle(
+        new Request("http://localhost/v1/youtube/video/list", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ handle: "legacychan", accessToken: "ya29.validTok" }),
+        }),
+      );
+      expect(bareRes1.status).toBe(200);
+      expect(forUsernameCalls).toBe(1);
+
+      const bareRes2 = await app.handle(
+        new Request("http://localhost/v1/youtube/video/list", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            handle: "legacychan",
+            accessToken: "ya29.validTok",
+            pageToken: "PAGE2",
+          }),
+        }),
+      );
+      expect(bareRes2.status).toBe(200);
+      expect(forUsernameCalls).toBe(1);
+
+      const explicitHandleRes = await app.handle(
+        new Request("http://localhost/v1/youtube/video/list", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ handle: "@legacychan", accessToken: "ya29.validTok" }),
+        }),
+      );
+      expect(explicitHandleRes.status).toBe(400);
+      expect(forHandleCalls).toBe(2);
+    } finally {
+      (google as any).youtube = origYoutube;
+      clearChannelUploadsCache();
+      resetCachedProviderForTesting();
+      if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+      else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+      if (prevLlmKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = prevLlmKey;
+      if (prevProvider === undefined) delete process.env.LLM_PROVIDER;
+      else process.env.LLM_PROVIDER = prevProvider;
+    }
+  });
 });

@@ -185,6 +185,15 @@ export class HealthAndCooldownEngine {
   public static readonly ALPHA_DECAY = 0.85;
   public static readonly BASE_BACKOFF_MS = 2_000;
   public static readonly MAX_BACKOFF_MS = 60_000;
+  public static readonly MAX_HEADER_COOLDOWN_MS = 3_600_000;
+
+  private static isRfcOrIsoDateString(trimmed: string): boolean {
+    return (
+      Number.isNaN(Number(trimmed)) &&
+      !/^[\d.+-]+$/.test(trimmed) &&
+      (/[a-zA-Z]{3}/.test(trimmed) || /^\d{4}-\d{2}-\d{2}[T\s]/i.test(trimmed))
+    );
+  }
 
   /**
    * Updates health score using Exponential Moving Average (EMA).
@@ -283,11 +292,14 @@ export class HealthAndCooldownEngine {
       if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(trimmed)) {
         const deltaSec = parseFloat(trimmed);
         if (!isNaN(deltaSec) && Number.isFinite(deltaSec) && deltaSec >= 0) {
-          return Math.max(1000, Math.ceil(deltaSec * 1000) + this.getJitterMs(500, 1500));
+          return Math.min(
+            this.MAX_HEADER_COOLDOWN_MS,
+            Math.max(1000, Math.ceil(deltaSec * 1000) + this.getJitterMs(500, 1500))
+          );
         }
       }
-      // Handle RFC 9110 HTTP-Date (skip pure numeric strings like "-1" so Date.parse doesn't misinterpret as year)
-      if (isNaN(Number(trimmed))) {
+      // Handle RFC 9110 HTTP-Date / ISO 8601 (reject numeric/dotted strings like "-1", "12.31.2099")
+      if (this.isRfcOrIsoDateString(trimmed)) {
         const parsedDate = Date.parse(trimmed);
         if (!isNaN(parsedDate)) {
           const serverDateStr = getHeader('date');
@@ -300,7 +312,10 @@ export class HealthAndCooldownEngine {
           }
           const diffMs = parsedDate - (now + skew);
           if (!isNaN(diffMs) && diffMs > 0) {
-            return Math.max(1000, diffMs + this.getJitterMs(500, 1500));
+            return Math.min(
+              this.MAX_HEADER_COOLDOWN_MS,
+              Math.max(1000, diffMs + this.getJitterMs(500, 1500))
+            );
           }
         }
       }
@@ -311,29 +326,39 @@ export class HealthAndCooldownEngine {
     if (resetHeader) {
       const trimmed = resetHeader.trim();
 
-      // Check for ISO 8601 string first (prevents parseFloat evaluating "2026-..." as 2026)
-      const isoParsed = Date.parse(trimmed);
-      if (!isNaN(isoParsed) && isNaN(Number(trimmed))) {
-        const diffMs = isoParsed - now;
-        return Math.max(1000, (diffMs > 0 ? diffMs : 0) + this.getJitterMs(500, 1500));
+      // Check for ISO 8601 / RFC date string first (prevents numeric prefix evaluation)
+      if (this.isRfcOrIsoDateString(trimmed)) {
+        const isoParsed = Date.parse(trimmed);
+        if (!isNaN(isoParsed)) {
+          const diffMs = isoParsed - now;
+          return Math.min(
+            this.MAX_HEADER_COOLDOWN_MS,
+            Math.max(1000, (diffMs > 0 ? diffMs : 0) + this.getJitterMs(500, 1500))
+          );
+        }
       }
 
-      // Numeric parsing
-      const resetVal = parseFloat(trimmed);
-      if (!isNaN(resetVal) && resetVal >= 0) {
-        let diffMs = 0;
-        if (resetVal < 100_000) {
-          // Relative seconds
-          diffMs = resetVal * 1000;
-        } else if (resetVal < 10_000_000_000) {
-          // Unix epoch seconds
-          diffMs = resetVal * 1000 - now;
-        } else {
-          // Unix epoch milliseconds
-          diffMs = resetVal - now;
-        }
-        if (!isNaN(diffMs) && diffMs > 0) {
-          return Math.max(1000, diffMs + this.getJitterMs(500, 1500));
+      // Strict full-token numeric parsing (prevents parseFloat("12.31.2099") -> 12.31)
+      if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(trimmed)) {
+        const resetVal = parseFloat(trimmed);
+        if (!isNaN(resetVal) && Number.isFinite(resetVal) && resetVal >= 0) {
+          let diffMs = 0;
+          if (resetVal < 100_000) {
+            // Relative seconds
+            diffMs = resetVal * 1000;
+          } else if (resetVal < 10_000_000_000) {
+            // Unix epoch seconds
+            diffMs = resetVal * 1000 - now;
+          } else {
+            // Unix epoch milliseconds
+            diffMs = resetVal - now;
+          }
+          if (!isNaN(diffMs) && diffMs > 0) {
+            return Math.min(
+              this.MAX_HEADER_COOLDOWN_MS,
+              Math.max(1000, Math.ceil(diffMs) + this.getJitterMs(500, 1500))
+            );
+          }
         }
       }
     }

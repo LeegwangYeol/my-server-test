@@ -963,6 +963,10 @@ export class UpstashRedisKeyStore implements IKeyStore {
         ) {
           const remainMs = Math.max(1000, Math.floor(st.cooldownUntil - nowMs));
           const syncStatus = st.status === 'RATE_LIMITED' ? 429 : (st.lastStatusCode ?? 503);
+          const minConsecCount =
+            st.status === 'TRANSIENT_BACKOFF'
+              ? Math.max(3, Math.floor(st.consecutiveFailures || 3))
+              : Math.max(1, Math.floor(st.consecutive429s || 1));
           await this.evalLua(
             RELEASE_KEY_LUA,
             [`openrouter:key:${cdKeyId}`],
@@ -971,6 +975,8 @@ export class UpstashRedisKeyStore implements IKeyStore {
               syncStatus,
               remainMs,
               sliceWellFormedUtf16(st.lastErrorMessage ?? 'Reconciled L1 cooldown', 200),
+              '0',
+              String(minConsecCount),
             ]
           );
         }

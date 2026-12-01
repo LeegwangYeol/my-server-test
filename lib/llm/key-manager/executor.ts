@@ -164,6 +164,22 @@ async function readBoundedErrorBody(
   return text;
 }
 
+function isDeadlineTimeoutSignal(signal?: AbortSignal): boolean {
+  if (!signal?.aborted) return false;
+  const reason = signal.reason;
+  return Boolean(
+    reason?.name === 'TimeoutError' ||
+      (typeof reason?.message === 'string' &&
+        (reason.message.includes('timed out') || reason.message.includes('DEADLINE_TIMEOUT')))
+  );
+}
+
+function createDeadlineTimeoutError(message: string): KeyManagerError {
+  const err = new KeyManagerError(message, 504, undefined, 'DEADLINE_TIMEOUT');
+  err.name = 'TimeoutError';
+  return err;
+}
+
 /**
  * Creates an attempt signal combining an attempt timeout with the client's abort signal.
  * Ensures proper cleanup of timers and event listeners to prevent resource leaks.
@@ -224,10 +240,16 @@ export async function executeWithResilientFailover(
   let loopGuard = 0;
   const maxLoopIterations = Math.max(maxAttempts * 3, keyConfigMap.size + 4);
   let lastStatusCode: number | null = null;
+  let stoppedOnNullReservation = false;
 
   while (attempt < maxAttempts && loopGuard < maxLoopIterations) {
     loopGuard++;
     if (clientSignal?.aborted) {
+      if (isDeadlineTimeoutSignal(clientSignal)) {
+        throw createDeadlineTimeoutError(
+          'DEADLINE_TIMEOUT: Server deadline timed out before handshake completed.'
+        );
+      }
       throw new KeyManagerError(
         'CLIENT_ABORTED: Client disconnected before handshake completed.',
         499,
@@ -239,6 +261,10 @@ export async function executeWithResilientFailover(
     // Step 1: Reserve next eligible key, strictly excluding previously attempted keys
     const reservation = await keyStore.reserveKey(attemptedKeyIds);
     if (!reservation) {
+      if (attemptedKeyIds.length > 0) {
+        stoppedOnNullReservation = true;
+        break;
+      }
       const allStates = await keyStore.getAllStates().catch(() => []);
       const enabledStates = allStates.filter((s) => s.status !== 'DISABLED');
       if (enabledStates.length > 0 && enabledStates.every((s) => s.status === 'EXHAUSTED')) {
@@ -286,6 +312,12 @@ export async function executeWithResilientFailover(
         cleanupSignal();
         if (clientSignal?.aborted) {
           void response.body?.cancel().catch(() => {});
+          if (isDeadlineTimeoutSignal(clientSignal)) {
+            await keyStore.releaseKey(keyId, leaseToken, 504, 2000, 'Server deadline timed out');
+            throw createDeadlineTimeoutError(
+              'DEADLINE_TIMEOUT: Server deadline timed out during handshake.'
+            );
+          }
           await keyStore.releaseKey(keyId, leaseToken, 499, 0, 'Client stream aborted');
           throw new KeyManagerError(
             'CLIENT_ABORTED: Client disconnected during handshake.',
@@ -298,6 +330,12 @@ export async function executeWithResilientFailover(
         await keyStore.acknowledgeHandshake(keyId, leaseToken);
         if (clientSignal?.aborted) {
           void response.body?.cancel().catch(() => {});
+          if (isDeadlineTimeoutSignal(clientSignal)) {
+            await keyStore.releaseKey(keyId, leaseToken, 504, 2000, 'Server deadline timed out');
+            throw createDeadlineTimeoutError(
+              'DEADLINE_TIMEOUT: Server deadline timed out during handshake.'
+            );
+          }
           await keyStore.releaseKey(keyId, leaseToken, 499, 0, 'Client stream aborted');
           throw new KeyManagerError(
             'CLIENT_ABORTED: Client disconnected during handshake.',
@@ -406,6 +444,26 @@ export async function executeWithResilientFailover(
     } catch (networkErr: any) {
       cleanupSignal();
 
+      if (
+        networkErr?.code === 'DEADLINE_TIMEOUT' ||
+        networkErr?.code === 'CLIENT_ABORTED'
+      ) {
+        throw networkErr;
+      }
+
+      if (isDeadlineTimeoutSignal(clientSignal)) {
+        await keyStore.releaseKey(
+          keyId,
+          leaseToken,
+          504,
+          2000,
+          'Server deadline timed out'
+        );
+        throw createDeadlineTimeoutError(
+          'DEADLINE_TIMEOUT: Server deadline timed out during handshake.'
+        );
+      }
+
       // If client aborted, release lease with status 499 (0 cooldown) and immediately rethrow
       const isClientAbort = clientSignal?.aborted;
       if (isClientAbort) {
@@ -442,7 +500,9 @@ export async function executeWithResilientFailover(
   // Terminal error classification after exhausting retry attempts:
   const allStates = await keyStore.getAllStates().catch(() => []);
   const enabledStates = allStates.filter((s) => s.status !== 'DISABLED');
-  const attemptedStates = enabledStates.filter((s) => attemptedKeyIds.includes(s.id));
+  const attemptedSet = new Set(attemptedKeyIds);
+  const attemptedStates = enabledStates.filter((s) => attemptedSet.has(s.id));
+  const unattemptedEnabled = enabledStates.filter((s) => !attemptedSet.has(s.id));
 
   // If all enabled accounts/keys are exhausted (402 credits drained)
   if (
@@ -452,12 +512,17 @@ export async function executeWithResilientFailover(
     throw new AllAccountsExhaustedError();
   }
 
-  // If all attempted keys are in RATE_LIMITED state (or last error was 429)
+  // If all attempted keys are in RATE_LIMITED state (or last error was 429),
+  // or reserveKey stopped early because remaining enabled keys are in cooldown / saturated
   const allAttemptedRateLimited =
     attemptedStates.length > 0 &&
     attemptedStates.every((s) => s.status === 'RATE_LIMITED' || s.status === 'EXHAUSTED');
 
-  if (allAttemptedRateLimited || lastStatusCode === 429) {
+  if (
+    allAttemptedRateLimited ||
+    lastStatusCode === 429 ||
+    (stoppedOnNullReservation && unattemptedEnabled.length > 0)
+  ) {
     throw new AllKeysRateLimitedError(5);
   }
 

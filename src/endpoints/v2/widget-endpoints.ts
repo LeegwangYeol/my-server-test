@@ -116,7 +116,10 @@ export function redactUpstreamLlmError(raw: unknown, maxChars = 300): string {
       /(\b(?:x-api-key|apikey|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
       "$1[REDACTED]",
     )
-    .replace(/(\bhttps?:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2")
+    .replace(
+      /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
+      "$1[REDACTED]$2",
+    )
     .replace(
       /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
       "$1[REDACTED]",
@@ -1676,7 +1679,9 @@ export const v2WidgetEndpoints = async (app: any) => {
           "image/gif": "gif",
         };
         const mime = (file.type ?? "").toLowerCase().trim();
-        const ext = ALLOWED_MIME[mime];
+        const ext = Object.prototype.hasOwnProperty.call(ALLOWED_MIME, mime)
+          ? ALLOWED_MIME[mime]
+          : undefined;
         if (!ext) {
           set.status = 400;
           return {

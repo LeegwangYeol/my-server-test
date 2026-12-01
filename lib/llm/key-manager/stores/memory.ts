@@ -411,10 +411,11 @@ export class MemoryKeyStore implements IKeyStore {
         const backoffMs = cooldown > 0 && Number.isFinite(cooldown) ? cooldown : 2500;
         if (
           record.state === 'WARMUP' ||
+          record.state === 'TRANSIENT_BACKOFF' ||
           (record.consecutiveFailures >= 3 && record.state === 'ACTIVE')
         ) {
           record.state = 'TRANSIENT_BACKOFF';
-          record.cooldownUntil = now + backoffMs;
+          record.cooldownUntil = Math.max(record.cooldownUntil, now + backoffMs);
           record.canaryToken = undefined;
         }
         record.lastStatusCode = statusCode;

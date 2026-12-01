@@ -310,10 +310,27 @@ export class RotatingLLMProvider implements LLMProvider {
       }
     };
 
+    const isDeadlineTimeout = (): boolean => {
+      if (!clientSignal?.aborted) return false;
+      const reason = clientSignal.reason;
+      return Boolean(
+        reason?.name === "TimeoutError" ||
+          (typeof reason?.message === "string" &&
+            (reason.message.includes("timed out") ||
+              reason.message.includes("DEADLINE_TIMEOUT"))),
+      );
+    };
+
     const onAbort = () => {
-      streamStatusCode = 499;
-      streamCooldownMs = 0;
-      streamErrorMessage = "Client disconnected";
+      if (isDeadlineTimeout()) {
+        streamStatusCode = 504;
+        streamCooldownMs = 2000;
+        streamErrorMessage = "Server deadline timed out";
+      } else {
+        streamStatusCode = 499;
+        streamCooldownMs = 0;
+        streamErrorMessage = "Client disconnected";
+      }
       void reader.cancel().catch(() => {});
     };
 
@@ -328,6 +345,15 @@ export class RotatingLLMProvider implements LLMProvider {
     try {
       while (true) {
         if (clientSignal?.aborted) {
+          if (isDeadlineTimeout()) {
+            streamStatusCode = 504;
+            streamCooldownMs = 2000;
+            streamErrorMessage = "Server deadline timed out";
+            throw Object.assign(
+              new Error("STREAM_TIMEOUT: Server deadline timed out during SSE stream"),
+              { name: "TimeoutError", statusCode: 504, code: "DEADLINE_TIMEOUT" },
+            );
+          }
           streamStatusCode = 499;
           streamCooldownMs = 0;
           streamErrorMessage = "Client disconnected";
@@ -429,12 +455,24 @@ export class RotatingLLMProvider implements LLMProvider {
         }
       }
     } catch (streamErr: any) {
-      if (clientSignal?.aborted || streamStatusCode === 499) {
+      if ((clientSignal?.aborted && !isDeadlineTimeout()) || streamStatusCode === 499) {
         streamStatusCode = 499;
         streamCooldownMs = 0;
         streamErrorMessage = "Client disconnected";
       } else {
-        if (streamStatusCode === 200) {
+        if (isDeadlineTimeout() || streamStatusCode === 504) {
+          streamStatusCode = 504;
+          streamCooldownMs = 2000;
+          if (!streamErrorMessage) {
+            streamErrorMessage = "Server deadline timed out";
+          }
+          if (!streamErr || !String(streamErr?.message ?? "").includes("STREAM_TIMEOUT")) {
+            throw Object.assign(
+              new Error("STREAM_TIMEOUT: Server deadline timed out during SSE stream"),
+              { name: "TimeoutError", statusCode: 504, code: "DEADLINE_TIMEOUT" },
+            );
+          }
+        } else if (streamStatusCode === 200) {
           streamStatusCode = 500;
           streamCooldownMs = 2000;
         }

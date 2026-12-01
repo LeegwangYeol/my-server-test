@@ -703450,16 +703450,17 @@ var v1VideoList = (app) => {
           auth: oauth2Client,
           timeout: 1e4
         });
-        const normalizedHandleKey = (handle.startsWith("@") ? handle : `@${handle}`).toLowerCase();
-        let uploadsPlaylistId = getCachedUploadsPlaylistId(normalizedHandleKey);
+        const isHandleFormat = handle.startsWith("@");
+        const lookupCacheKey = isHandleFormat ? handle.toLowerCase() : `bare:${handle.toLowerCase()}`;
+        let uploadsPlaylistId = getCachedUploadsPlaylistId(lookupCacheKey) ?? (!isHandleFormat ? getCachedUploadsPlaylistId(`@${handle.toLowerCase()}`) : void 0);
         if (!uploadsPlaylistId) {
           const tokenDigest = import_node_crypto.default.createHash("sha256").update(accessToken).digest("hex").slice(0, 24);
-          const inflightKey = `${normalizedHandleKey}\0${tokenDigest}`;
+          const inflightKey = `${lookupCacheKey}\0${tokenDigest}`;
           let lookupPromise = inflightUploadsLookups.get(inflightKey);
           if (!lookupPromise) {
             lookupPromise = (async () => {
-              const isHandleFormat = handle.startsWith("@");
               const handleArg = isHandleFormat ? handle : `@${handle}`;
+              let matchedViaHandle = true;
               let channelResponse = await executeYoutubeWithRetry(
                 () => youtube.channels.list({
                   part: ["contentDetails"],
@@ -703467,6 +703468,7 @@ var v1VideoList = (app) => {
                 })
               );
               if (!channelResponse.data.items?.length && !isHandleFormat) {
+                matchedViaHandle = false;
                 channelResponse = await executeYoutubeWithRetry(
                   () => youtube.channels.list({
                     part: ["contentDetails"],
@@ -703476,7 +703478,10 @@ var v1VideoList = (app) => {
               }
               const resolvedId = channelResponse.data.items?.[0]?.contentDetails?.relatedPlaylists?.uploads ?? void 0;
               if (resolvedId) {
-                setCachedUploadsPlaylistId(normalizedHandleKey, resolvedId);
+                setCachedUploadsPlaylistId(lookupCacheKey, resolvedId);
+                if (!isHandleFormat && matchedViaHandle) {
+                  setCachedUploadsPlaylistId(handleArg.toLowerCase(), resolvedId);
+                }
               }
               return resolvedId;
             })().finally(() => {
@@ -712645,6 +712650,9 @@ function extractChoiceText(content) {
   }
   return void 0;
 }
+function isRfcOrIsoDateHeader(v) {
+  return Number.isNaN(Number(v)) && !/^[\d.+-]+$/.test(v) && (/[a-zA-Z]{3}/.test(v) || /^\d{4}-\d{2}-\d{2}[T\s]/i.test(v));
+}
 function parseExactRetryAfterSec(header, dateHeader) {
   if (!header) return void 0;
   const v = header.trim();
@@ -712656,7 +712664,7 @@ function parseExactRetryAfterSec(header, dateHeader) {
     }
     return void 0;
   }
-  if (!Number.isNaN(Number(v))) return void 0;
+  if (!isRfcOrIsoDateHeader(v)) return void 0;
   const at = Date.parse(v);
   if (!Number.isNaN(at)) {
     let skew = 0;
@@ -712670,6 +712678,7 @@ function parseExactRetryAfterSec(header, dateHeader) {
   return void 0;
 }
 var RETRYABLE_STATUS = /* @__PURE__ */ new Set([429, 500, 502, 503, 504]);
+var MAX_RETRY_AFTER_HEADER_MS = 36e5;
 function backoffMs(attempt) {
   const base = Math.min(500 * 2 ** attempt, 2e3);
   return Math.round(base * (0.8 + Math.random() * 0.4));
@@ -712681,14 +712690,14 @@ function parseRetryAfterMs(header, dateHeader) {
   if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(v)) {
     const sec = parseFloat(v);
     if (!Number.isNaN(sec) && Number.isFinite(sec) && sec >= 0) {
-      const baseMs = sec * 1e3;
+      const baseMs = Math.min(MAX_RETRY_AFTER_HEADER_MS, sec * 1e3);
       if (baseMs === 0) return 0;
       const jitter = 0.8 + Math.random() * 0.4;
-      return Math.max(0, Math.round(baseMs * jitter));
+      return Math.min(MAX_RETRY_AFTER_HEADER_MS, Math.max(0, Math.round(baseMs * jitter)));
     }
     return void 0;
   }
-  if (!Number.isNaN(Number(v))) {
+  if (!isRfcOrIsoDateHeader(v)) {
     return void 0;
   }
   const at = Date.parse(v);
@@ -712700,10 +712709,10 @@ function parseRetryAfterMs(header, dateHeader) {
         skew = serverTime - Date.now();
       }
     }
-    const diff = at - (Date.now() + skew);
+    const diff = Math.min(MAX_RETRY_AFTER_HEADER_MS, at - (Date.now() + skew));
     if (diff <= 0) return 0;
     const jitter = 0.8 + Math.random() * 0.4;
-    return Math.max(0, Math.round(diff * jitter));
+    return Math.min(MAX_RETRY_AFTER_HEADER_MS, Math.max(0, Math.round(diff * jitter)));
   }
   return void 0;
 }
@@ -712800,6 +712809,12 @@ var HealthAndCooldownEngine = class {
   static {
     this.MAX_BACKOFF_MS = 6e4;
   }
+  static {
+    this.MAX_HEADER_COOLDOWN_MS = 36e5;
+  }
+  static isRfcOrIsoDateString(trimmed) {
+    return Number.isNaN(Number(trimmed)) && !/^[\d.+-]+$/.test(trimmed) && (/[a-zA-Z]{3}/.test(trimmed) || /^\d{4}-\d{2}-\d{2}[T\s]/i.test(trimmed));
+  }
   /**
    * Updates health score using Exponential Moving Average (EMA).
    */
@@ -712875,10 +712890,13 @@ var HealthAndCooldownEngine = class {
       if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(trimmed)) {
         const deltaSec = parseFloat(trimmed);
         if (!isNaN(deltaSec) && Number.isFinite(deltaSec) && deltaSec >= 0) {
-          return Math.max(1e3, Math.ceil(deltaSec * 1e3) + this.getJitterMs(500, 1500));
+          return Math.min(
+            this.MAX_HEADER_COOLDOWN_MS,
+            Math.max(1e3, Math.ceil(deltaSec * 1e3) + this.getJitterMs(500, 1500))
+          );
         }
       }
-      if (isNaN(Number(trimmed))) {
+      if (this.isRfcOrIsoDateString(trimmed)) {
         const parsedDate = Date.parse(trimmed);
         if (!isNaN(parsedDate)) {
           const serverDateStr = getHeader("date");
@@ -712891,7 +712909,10 @@ var HealthAndCooldownEngine = class {
           }
           const diffMs = parsedDate - (now + skew);
           if (!isNaN(diffMs) && diffMs > 0) {
-            return Math.max(1e3, diffMs + this.getJitterMs(500, 1500));
+            return Math.min(
+              this.MAX_HEADER_COOLDOWN_MS,
+              Math.max(1e3, diffMs + this.getJitterMs(500, 1500))
+            );
           }
         }
       }
@@ -712899,23 +712920,33 @@ var HealthAndCooldownEngine = class {
     const resetHeader = getHeader("x-ratelimit-reset");
     if (resetHeader) {
       const trimmed = resetHeader.trim();
-      const isoParsed = Date.parse(trimmed);
-      if (!isNaN(isoParsed) && isNaN(Number(trimmed))) {
-        const diffMs = isoParsed - now;
-        return Math.max(1e3, (diffMs > 0 ? diffMs : 0) + this.getJitterMs(500, 1500));
-      }
-      const resetVal = parseFloat(trimmed);
-      if (!isNaN(resetVal) && resetVal >= 0) {
-        let diffMs = 0;
-        if (resetVal < 1e5) {
-          diffMs = resetVal * 1e3;
-        } else if (resetVal < 1e10) {
-          diffMs = resetVal * 1e3 - now;
-        } else {
-          diffMs = resetVal - now;
+      if (this.isRfcOrIsoDateString(trimmed)) {
+        const isoParsed = Date.parse(trimmed);
+        if (!isNaN(isoParsed)) {
+          const diffMs = isoParsed - now;
+          return Math.min(
+            this.MAX_HEADER_COOLDOWN_MS,
+            Math.max(1e3, (diffMs > 0 ? diffMs : 0) + this.getJitterMs(500, 1500))
+          );
         }
-        if (!isNaN(diffMs) && diffMs > 0) {
-          return Math.max(1e3, diffMs + this.getJitterMs(500, 1500));
+      }
+      if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(trimmed)) {
+        const resetVal = parseFloat(trimmed);
+        if (!isNaN(resetVal) && Number.isFinite(resetVal) && resetVal >= 0) {
+          let diffMs = 0;
+          if (resetVal < 1e5) {
+            diffMs = resetVal * 1e3;
+          } else if (resetVal < 1e10) {
+            diffMs = resetVal * 1e3 - now;
+          } else {
+            diffMs = resetVal - now;
+          }
+          if (!isNaN(diffMs) && diffMs > 0) {
+            return Math.min(
+              this.MAX_HEADER_COOLDOWN_MS,
+              Math.max(1e3, Math.ceil(diffMs) + this.getJitterMs(500, 1500))
+            );
+          }
         }
       }
     }
@@ -713053,6 +713084,18 @@ async function readBoundedErrorBody(response, maxBytes, attemptSignal) {
   }
   return text;
 }
+function isDeadlineTimeoutSignal(signal) {
+  if (!signal?.aborted) return false;
+  const reason = signal.reason;
+  return Boolean(
+    reason?.name === "TimeoutError" || typeof reason?.message === "string" && (reason.message.includes("timed out") || reason.message.includes("DEADLINE_TIMEOUT"))
+  );
+}
+function createDeadlineTimeoutError(message) {
+  const err = new KeyManagerError(message, 504, void 0, "DEADLINE_TIMEOUT");
+  err.name = "TimeoutError";
+  return err;
+}
 function createAttemptSignal(timeoutMs, clientSignal) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => {
@@ -713083,9 +713126,15 @@ async function executeWithResilientFailover(keyStore, keyConfigMap, requestFacto
   let loopGuard = 0;
   const maxLoopIterations = Math.max(maxAttempts * 3, keyConfigMap.size + 4);
   let lastStatusCode = null;
+  let stoppedOnNullReservation = false;
   while (attempt < maxAttempts && loopGuard < maxLoopIterations) {
     loopGuard++;
     if (clientSignal?.aborted) {
+      if (isDeadlineTimeoutSignal(clientSignal)) {
+        throw createDeadlineTimeoutError(
+          "DEADLINE_TIMEOUT: Server deadline timed out before handshake completed."
+        );
+      }
       throw new KeyManagerError(
         "CLIENT_ABORTED: Client disconnected before handshake completed.",
         499,
@@ -713095,6 +713144,10 @@ async function executeWithResilientFailover(keyStore, keyConfigMap, requestFacto
     }
     const reservation = await keyStore.reserveKey(attemptedKeyIds);
     if (!reservation) {
+      if (attemptedKeyIds.length > 0) {
+        stoppedOnNullReservation = true;
+        break;
+      }
       const allStates2 = await keyStore.getAllStates().catch(() => []);
       const enabledStates2 = allStates2.filter((s) => s.status !== "DISABLED");
       if (enabledStates2.length > 0 && enabledStates2.every((s) => s.status === "EXHAUSTED")) {
@@ -713132,6 +713185,12 @@ async function executeWithResilientFailover(keyStore, keyConfigMap, requestFacto
         if (clientSignal?.aborted) {
           void response.body?.cancel().catch(() => {
           });
+          if (isDeadlineTimeoutSignal(clientSignal)) {
+            await keyStore.releaseKey(keyId, leaseToken, 504, 2e3, "Server deadline timed out");
+            throw createDeadlineTimeoutError(
+              "DEADLINE_TIMEOUT: Server deadline timed out during handshake."
+            );
+          }
           await keyStore.releaseKey(keyId, leaseToken, 499, 0, "Client stream aborted");
           throw new KeyManagerError(
             "CLIENT_ABORTED: Client disconnected during handshake.",
@@ -713144,6 +713203,12 @@ async function executeWithResilientFailover(keyStore, keyConfigMap, requestFacto
         if (clientSignal?.aborted) {
           void response.body?.cancel().catch(() => {
           });
+          if (isDeadlineTimeoutSignal(clientSignal)) {
+            await keyStore.releaseKey(keyId, leaseToken, 504, 2e3, "Server deadline timed out");
+            throw createDeadlineTimeoutError(
+              "DEADLINE_TIMEOUT: Server deadline timed out during handshake."
+            );
+          }
           await keyStore.releaseKey(keyId, leaseToken, 499, 0, "Client stream aborted");
           throw new KeyManagerError(
             "CLIENT_ABORTED: Client disconnected during handshake.",
@@ -713225,6 +713290,21 @@ async function executeWithResilientFailover(keyStore, keyConfigMap, requestFacto
       return { response: clientErrResponse, keyId, leaseToken };
     } catch (networkErr) {
       cleanupSignal();
+      if (networkErr?.code === "DEADLINE_TIMEOUT" || networkErr?.code === "CLIENT_ABORTED") {
+        throw networkErr;
+      }
+      if (isDeadlineTimeoutSignal(clientSignal)) {
+        await keyStore.releaseKey(
+          keyId,
+          leaseToken,
+          504,
+          2e3,
+          "Server deadline timed out"
+        );
+        throw createDeadlineTimeoutError(
+          "DEADLINE_TIMEOUT: Server deadline timed out during handshake."
+        );
+      }
       const isClientAbort = clientSignal?.aborted;
       if (isClientAbort) {
         await keyStore.releaseKey(keyId, leaseToken, 499, 0, "Client stream aborted");
@@ -713254,12 +713334,14 @@ async function executeWithResilientFailover(keyStore, keyConfigMap, requestFacto
   }
   const allStates = await keyStore.getAllStates().catch(() => []);
   const enabledStates = allStates.filter((s) => s.status !== "DISABLED");
-  const attemptedStates = enabledStates.filter((s) => attemptedKeyIds.includes(s.id));
+  const attemptedSet = new Set(attemptedKeyIds);
+  const attemptedStates = enabledStates.filter((s) => attemptedSet.has(s.id));
+  const unattemptedEnabled = enabledStates.filter((s) => !attemptedSet.has(s.id));
   if (enabledStates.length > 0 && enabledStates.every((s) => s.status === "EXHAUSTED") || attemptedStates.length > 0 && attemptedStates.every((s) => s.status === "EXHAUSTED")) {
     throw new AllAccountsExhaustedError();
   }
   const allAttemptedRateLimited = attemptedStates.length > 0 && attemptedStates.every((s) => s.status === "RATE_LIMITED" || s.status === "EXHAUSTED");
-  if (allAttemptedRateLimited || lastStatusCode === 429) {
+  if (allAttemptedRateLimited || lastStatusCode === 429 || stoppedOnNullReservation && unattemptedEnabled.length > 0) {
     throw new AllKeysRateLimitedError(5);
   }
   throw new FailoverExhaustedError(attemptedKeyIds);
@@ -713559,9 +713641,9 @@ var MemoryKeyStore = class {
       if (record.state !== "EXHAUSTED" && record.state !== "DISABLED") {
         record.consecutiveFailures++;
         const backoffMs2 = cooldown > 0 && Number.isFinite(cooldown) ? cooldown : 2500;
-        if (record.state === "WARMUP" || record.consecutiveFailures >= 3 && record.state === "ACTIVE") {
+        if (record.state === "WARMUP" || record.state === "TRANSIENT_BACKOFF" || record.consecutiveFailures >= 3 && record.state === "ACTIVE") {
           record.state = "TRANSIENT_BACKOFF";
-          record.cooldownUntil = now + backoffMs2;
+          record.cooldownUntil = Math.max(record.cooldownUntil, now + backoffMs2);
           record.canaryToken = void 0;
         }
         record.lastStatusCode = statusCode;
@@ -713949,10 +714031,23 @@ var RotatingLLMProvider = class {
         if (timer !== void 0) clearTimeout(timer);
       }
     };
+    const isDeadlineTimeout = () => {
+      if (!clientSignal?.aborted) return false;
+      const reason = clientSignal.reason;
+      return Boolean(
+        reason?.name === "TimeoutError" || typeof reason?.message === "string" && (reason.message.includes("timed out") || reason.message.includes("DEADLINE_TIMEOUT"))
+      );
+    };
     const onAbort = () => {
-      streamStatusCode = 499;
-      streamCooldownMs = 0;
-      streamErrorMessage = "Client disconnected";
+      if (isDeadlineTimeout()) {
+        streamStatusCode = 504;
+        streamCooldownMs = 2e3;
+        streamErrorMessage = "Server deadline timed out";
+      } else {
+        streamStatusCode = 499;
+        streamCooldownMs = 0;
+        streamErrorMessage = "Client disconnected";
+      }
       void reader.cancel().catch(() => {
       });
     };
@@ -713966,6 +714061,15 @@ var RotatingLLMProvider = class {
     try {
       while (true) {
         if (clientSignal?.aborted) {
+          if (isDeadlineTimeout()) {
+            streamStatusCode = 504;
+            streamCooldownMs = 2e3;
+            streamErrorMessage = "Server deadline timed out";
+            throw Object.assign(
+              new Error("STREAM_TIMEOUT: Server deadline timed out during SSE stream"),
+              { name: "TimeoutError", statusCode: 504, code: "DEADLINE_TIMEOUT" }
+            );
+          }
           streamStatusCode = 499;
           streamCooldownMs = 0;
           streamErrorMessage = "Client disconnected";
@@ -714059,12 +714163,24 @@ var RotatingLLMProvider = class {
         }
       }
     } catch (streamErr) {
-      if (clientSignal?.aborted || streamStatusCode === 499) {
+      if (clientSignal?.aborted && !isDeadlineTimeout() || streamStatusCode === 499) {
         streamStatusCode = 499;
         streamCooldownMs = 0;
         streamErrorMessage = "Client disconnected";
       } else {
-        if (streamStatusCode === 200) {
+        if (isDeadlineTimeout() || streamStatusCode === 504) {
+          streamStatusCode = 504;
+          streamCooldownMs = 2e3;
+          if (!streamErrorMessage) {
+            streamErrorMessage = "Server deadline timed out";
+          }
+          if (!streamErr || !String(streamErr?.message ?? "").includes("STREAM_TIMEOUT")) {
+            throw Object.assign(
+              new Error("STREAM_TIMEOUT: Server deadline timed out during SSE stream"),
+              { name: "TimeoutError", statusCode: 504, code: "DEADLINE_TIMEOUT" }
+            );
+          }
+        } else if (streamStatusCode === 200) {
           streamStatusCode = 500;
           streamCooldownMs = 2e3;
         }
@@ -714315,6 +714431,7 @@ local status = tonumber(ARGV[2]) or 0
 local cooldown_ms = tonumber(ARGV[3]) or 0
 local err_msg = ARGV[4] or ""
 local allow_failopen_grad = ARGV[5] == "1"
+local min_consec_count = tonumber(ARGV[6]) or 0
 
 local leases_zset = "openrouter:key:" .. key_id .. ":leases"
 
@@ -714358,7 +714475,10 @@ elseif status == 429 then
     -- CRITICAL SAFETY GUARD: NEVER overwrite permanent EXHAUSTED with temporary RATE_LIMITED!
     if current_state ~= 'EXHAUSTED' and current_state ~= 'DISABLED' then
         local safe_cd = cooldown_ms >= 1000 and cooldown_ms or 1000
-        redis.call('HINCRBY', hash, 'consecutive_429s', 1)
+        local new_c429 = redis.call('HINCRBY', hash, 'consecutive_429s', 1)
+        if min_consec_count > new_c429 then
+            redis.call('HSET', hash, 'consecutive_429s', min_consec_count)
+        end
         redis.call('HSET', hash, 'state', 'RATE_LIMITED')
         redis.call('HSET', hash, 'cooldown_until', now + safe_cd)
         redis.call('HSET', hash, 'last_error_code', 429)
@@ -714415,10 +714535,17 @@ elseif status >= 500 or (status == 0 and cooldown_ms > 0) or status == 408 then
     -- Transient network drop, timeout, or upstream 5xx (never overwrite EXHAUSTED/DISABLED)
     if current_state ~= 'EXHAUSTED' and current_state ~= 'DISABLED' then
         local fails = redis.call('HINCRBY', hash, 'consecutive_failures', 1)
+        if min_consec_count > fails then
+            fails = min_consec_count
+            redis.call('HSET', hash, 'consecutive_failures', fails)
+        end
         local backoff_ms = cooldown_ms > 0 and cooldown_ms or 2500
-        if current_state == 'WARMUP' or (fails >= 3 and current_state == 'ACTIVE') then
+        local prev_cd = tonumber(redis.call('HGET', hash, 'cooldown_until')) or 0
+        if current_state == 'WARMUP' or (fails >= 3 and (current_state == 'ACTIVE' or current_state == 'TRANSIENT_BACKOFF' or (current_state == 'RATE_LIMITED' and now >= prev_cd))) then
             redis.call('HSET', hash, 'state', 'TRANSIENT_BACKOFF')
-            redis.call('HSET', hash, 'cooldown_until', now + backoff_ms)
+            local next_cd = now + backoff_ms
+            if prev_cd > next_cd then next_cd = prev_cd end
+            redis.call('HSET', hash, 'cooldown_until', next_cd)
             redis.call('HDEL', hash, 'canary_token')
         end
         redis.call('HSET', hash, 'last_error_code', status)
@@ -715191,6 +715318,7 @@ var UpstashRedisKeyStore = class {
         if (st && (st.status === "RATE_LIMITED" || st.status === "TRANSIENT_BACKOFF") && Number.isFinite(st.cooldownUntil) && st.cooldownUntil > nowMs) {
           const remainMs = Math.max(1e3, Math.floor(st.cooldownUntil - nowMs));
           const syncStatus = st.status === "RATE_LIMITED" ? 429 : st.lastStatusCode ?? 503;
+          const minConsecCount = st.status === "TRANSIENT_BACKOFF" ? Math.max(3, Math.floor(st.consecutiveFailures || 3)) : Math.max(1, Math.floor(st.consecutive429s || 1));
           await this.evalLua(
             RELEASE_KEY_LUA,
             [`openrouter:key:${cdKeyId}`],
@@ -715198,7 +715326,9 @@ var UpstashRedisKeyStore = class {
               `reconcile:${cdKeyId}:${nowMs}`,
               syncStatus,
               remainMs,
-              sliceWellFormedUtf16(st.lastErrorMessage ?? "Reconciled L1 cooldown", 200)
+              sliceWellFormedUtf16(st.lastErrorMessage ?? "Reconciled L1 cooldown", 200),
+              "0",
+              String(minConsecCount)
             ]
           );
         }
@@ -715583,7 +715713,7 @@ function createRotatingOrConfiguredProvider() {
   }
   const singleKey = process.env.LLM_API_KEY?.trim();
   if (!singleKey) return null;
-  const preset = PRESETS[providerName];
+  const preset = Object.prototype.hasOwnProperty.call(PRESETS, providerName) ? PRESETS[providerName] : void 0;
   if (!preset) {
     throw new Error(
       `[llm] unknown LLM_PROVIDER="${providerName}". Pick one of: ${Object.keys(PRESETS).join(", ")}, custom`
@@ -716637,7 +716767,10 @@ function redactUpstreamLlmError(raw, maxChars = 300) {
   ).replace(
     /(\b(?:x-api-key|apikey|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
     "$1[REDACTED]"
-  ).replace(/(\bhttps?:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2").replace(
+  ).replace(
+    /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
+    "$1[REDACTED]$2"
+  ).replace(
     /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
     "$1[REDACTED]"
   ).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ").trim();
@@ -717806,7 +717939,7 @@ var v2WidgetEndpoints = async (app) => {
           "image/gif": "gif"
         };
         const mime2 = (file2.type ?? "").toLowerCase().trim();
-        const ext = ALLOWED_MIME[mime2];
+        const ext = Object.prototype.hasOwnProperty.call(ALLOWED_MIME, mime2) ? ALLOWED_MIME[mime2] : void 0;
         if (!ext) {
           set.status = 400;
           return {
@@ -718327,7 +718460,10 @@ async function sendNaverMail(input, options) {
   } catch (err) {
     resetTransporterCache();
     const rawMsg = err instanceof Error ? err.message : String(err);
-    const safeLogMsg = rawMsg.replace(/(\bhttps?:\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2").replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").slice(0, 300);
+    const safeLogMsg = rawMsg.replace(
+      /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
+      "$1[REDACTED]$2"
+    ).replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").slice(0, 300);
     console.error("[lib/mail/naver] sendNaverMail error:", safeLogMsg);
     throw explainSmtpError(err);
   }
@@ -719501,7 +719637,15 @@ var v2LlmEndpoints = async (app) => {
         } catch (err) {
           const rawMessage = err instanceof Error ? err.message : String(err);
           const message = redactUpstreamLlmError(rawMessage);
-          if (request?.signal?.aborted || err?.statusCode === 499 || err?.code === "CLIENT_ABORTED" || !llmDeadline.isTimedOut() && err?.name === "AbortError") {
+          if (!request?.signal?.aborted && (llmDeadline.isTimedOut() || err?.code === "DEADLINE_TIMEOUT" || err?.statusCode === 504 || err?.name === "TimeoutError" || rawMessage.includes("STREAM_TIMEOUT"))) {
+            console.error("[v2/admin/llm/generate] timed out:", message);
+            set.status = 504;
+            return {
+              success: false,
+              error: message || `LLM generation timed out after ${llmTimeoutMs}ms`
+            };
+          }
+          if (request?.signal?.aborted || err?.statusCode === 499 || err?.code === "CLIENT_ABORTED" || err?.name === "AbortError") {
             set.status = 499;
             return { success: false, error: "Client aborted request." };
           }
@@ -720110,7 +720254,9 @@ function exceedsMaxJsonDepth(text, maxDepth = 64) {
   }
   return false;
 }
-function inspectRootJsonObject(text) {
+function inspectRootJsonObject(text, reqPath = "/v2/ask") {
+  const isAsk = reqPath === "/v2/ask";
+  const isView = reqPath === "/v2/widget/view";
   const firstSlice = /* @__PURE__ */ new Map();
   const duplicateValues = /* @__PURE__ */ new Map();
   const objectFieldSpans = /* @__PURE__ */ Object.create(null);
@@ -720233,19 +720379,19 @@ function inspectRootJsonObject(text) {
     }
     if (keyName === "__proto__" || keyName === "constructor" || keyName === "prototype") {
       protoPayloadChars += keyEnd - keyStart + rawValSpan;
-    } else if (keyName === "message") {
-      if (rawValSpan > messageRawChars) {
-        messageRawChars = rawValSpan;
-      }
     } else if (keyName === "widgetId") {
       if (rawValSpan > widgetIdRawChars) {
         widgetIdRawChars = rawValSpan;
       }
-    } else if (keyName === "accessToken") {
+    } else if (isAsk && keyName === "message") {
+      if (rawValSpan > messageRawChars) {
+        messageRawChars = rawValSpan;
+      }
+    } else if (isAsk && keyName === "accessToken") {
       if (rawValSpan > accessTokenRawChars) {
         accessTokenRawChars = rawValSpan;
       }
-    } else if (keyName === "threadId" || keyName === "browserInfo" || keyName === "search") {
+    } else if (isView && keyName === "threadId" || isAsk && (keyName === "threadId" || keyName === "browserInfo" || keyName === "search")) {
       if (rawValSpan > maxKnownAuxRawChars) {
         maxKnownAuxRawChars = rawValSpan;
       }
@@ -720306,7 +720452,7 @@ var createApp = async (serverless = false) => {
       }
     };
     applyCorsHeaders();
-    if (request.url && request.url.length > 8192 && request.method !== "OPTIONS") {
+    if (request.url && request.url.length > 8192) {
       set.status = 413;
       applyCorsHeaders();
       return {
@@ -720327,7 +720473,7 @@ var createApp = async (serverless = false) => {
     const contentLength = request.headers.get("content-length");
     if (contentLength !== null) {
       const limit = isUpload ? MAX_UPLOAD_BODY_SIZE : MAX_REQUEST_BODY_SIZE;
-      const parts = contentLength.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+      const parts = contentLength.split(",").map((s) => s.trim());
       if (parts.length === 0 || parts.some((p) => !/^\d+$/.test(p))) {
         set.status = 400;
         applyCorsHeaders();
@@ -720668,14 +720814,15 @@ var createApp = async (serverless = false) => {
           unknownRawChars,
           duplicateValues,
           objectFieldSpans
-        } = inspectRootJsonObject(text);
+        } = inspectRootJsonObject(text, reqPath);
         const maxRootProps = reqPath === "/v2/ask" ? 32 : 12;
         const messageRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16e3;
         const widgetIdRawLimit = reqPath === "/v2/widget/view" ? 2500 : 4200;
         const accessTokenRawLimit = reqPath === "/v2/widget/view" ? 2500 : 8e3;
         const auxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 6e3;
+        const unknownRawLimit = 2100;
         const askMsgHandlesLimit = reqPath === "/v2/ask" && typeof parsed.message === "string" && parsed.message.length > 4e3;
-        if (rootPropCount > maxRootProps || protoPayloadChars > protoLimit || structuralWsChars > 2e3 || widgetIdRawChars > widgetIdRawLimit || accessTokenRawChars > accessTokenRawLimit || !askMsgHandlesLimit && messageRawChars > messageRawLimit || maxKnownAuxRawChars > auxRawLimit || reqPath !== "/v2/ask" && unknownRawChars > auxRawLimit) {
+        if (rootPropCount > maxRootProps || protoPayloadChars > protoLimit || structuralWsChars > 2e3 || widgetIdRawChars > widgetIdRawLimit || accessTokenRawChars > accessTokenRawLimit || !askMsgHandlesLimit && messageRawChars > messageRawLimit || maxKnownAuxRawChars > auxRawLimit || reqPath !== "/v2/ask" && unknownRawChars > unknownRawLimit) {
           throw new Error("PAYLOAD_TOO_LARGE");
         }
         for (const spanKey of Object.keys(objectFieldSpans)) {
