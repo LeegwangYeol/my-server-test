@@ -3325,3 +3325,16 @@ This document serves as the shared communication channel between the AI Team (Ge
   3. **YouTube `forUsername` vs `@handle` Cache Key Isolation, Prototype Lookup Guards & DSN Secret Redaction (`src/endpoints/v1/youtube/video-list.ts`, `lib/llm/factory.ts`, `src/endpoints/v2/widget-endpoints.ts`, `lib/mail/naver.ts`, `src/app.ts`)**: Isolated legacy `forUsername` fallback cache entries (`bare:<handle>`) from explicit `@<handle>` lookups while preserving O(1) pagination hits, guarded `PRESETS` and `ALLOWED_MIME` with `Object.prototype.hasOwnProperty.call` (`LLM_PROVIDER=constructor`), rejected empty-comma `Content-Length` headers (`400`) and `>8KB` `OPTIONS` URIs (`413`), and expanded credentialed URI redaction to `smtps://`, `postgres(ql)://`, and `rediss://`.
 - **Status**: **381 / 381 PASS (`bun test`, 2,714 `expect()` assertions across 14 files), Local 35/35 & Remote 35/35 PASS (`morning-audit-runner.ts`), 0 TypeScript errors, `api/index.js` synchronized & committed locally with `[skip ci]`.**
 
+
+---
+
+## 112. Daily Load Test & Security Audit Attestation (`[세션명: 토키 위젯 일일 부하 테스트]`, 2026-12-02)
+
+- **Trigger**: Scheduled single-agent daily load & adversarial security audit (`development` integrity mode, zero multi-agent swarm, zero Vercel/Supabase/Upstash/OpenRouter quota burn).
+- **Controlled Concurrency & 429/402 Failover (`R1`)**:
+  - Wave 1 Cold Failover Burst (`18` concurrent requests: `16` full SSE + `2` mid-stream `SIGKILL` aborts): **`102.35 ms`** wall-clock (`Min: 96.62 ms`, `p50: 98.28 ms`, `p95/Max: 100.56 ms`), `16/16` (`100%`) SSE `[DONE]`, `0` calls to sibling bankrupt key `k2-dead-b` (`acc-bankrupt` fast-break), `0.22 ms` `request.signal` mid-stream `CLOSED_CLEANLY`, `ZCARD = 0`.
+  - Wave 2 Warm Steady-State (`12` concurrent requests): **`85.57 ms`** wall-clock (`Min: 82.73 ms`, `p50: 83.60 ms`, `p95/Max: 85.22 ms`), `12/12` (`100%`) SSE `[DONE]`, `0` calls to broken/rate-limited keys `k1..k4`, `ZCARD = 0`.
+- **Adversarial Perimeter Audit & Auto-Patches (`R2`)**:
+  - **35 / 35 live `/usr/bin/curl` vectors PASS** (`403` whitelist guard, `413` payload/URI/depth/escape-amplification guard, `400` SSRF/clickjacking, `401` zero-allocation admin drain, `502` secret redaction, `504` server deadline timeout, `429` IP rate limit).
+  - Patched 5 vulnerabilities: (1) `executor.ts`, `rotating-provider.ts`, & `llm-endpoints.ts` server deadline `TimeoutError` `504` classification & `TRANSIENT_BACKOFF` key penalty instead of `499`, (2) `executor.ts` 1-2 key pure `5xx` `FailoverExhaustedError(503)` classification, (3) `scripts.ts` & `upstash-redis.ts` `ARGV[6]` `min_consec_count` fail-open `TRANSIENT_BACKOFF`/`consecutive_429s` reconciliation, (4) `src/app.ts` route-aware `\uXXXX` cross-field `413` bounds on `/v2/widget/view` & `/v2/widget/create-thread` + `video-list.ts` `@handle` cache symmetry, and (5) `tokki-widget` `ChatWidget.tsx` `pickSafeColor` & `LanguageSelector.tsx` `--placeholder-color` CSS custom-property sanitization.
+- **Verification & Bundle (`R3`)**: Backend `bun test` **381 / 381 PASS** (`2,714` assertions) + Frontend `bun test` **53 / 53 PASS** (`427` assertions) = **434 / 434 PASS** (`3,141` assertions), `npx tsc --noEmit` `0` errors, `api/index.js` (`27.1MB`) re-bundled, Korean `stress_test_audit.md` (`v8.0.0-DAILY-KO`) generated, committed locally with `[skip ci]`.
