@@ -81,11 +81,18 @@ export const v2MailEndpoints = async (app: any) => {
           set.status = 400;
           return { success: false, error: "subject exceeds maximum length of 1000 characters" };
         }
-        if (/[\r\n\x00-\x1f\x7f]/.test(subject) || (body?.from && /[\r\n\x00-\x1f\x7f]/.test(body.from))) {
+        const cleanFrom =
+          typeof body?.from === "string"
+            ? toWellFormedUtf16(body.from)
+            : undefined;
+        if (
+          /[\r\n\x00-\x1f\x7f]/.test(subject) ||
+          (cleanFrom && /[\r\n\x00-\x1f\x7f]/.test(cleanFrom))
+        ) {
           set.status = 400;
           return { success: false, error: "invalid header characters (CRLF prohibited)" };
         }
-        if (body?.from && body.from.trim().length > 320) {
+        if (cleanFrom && cleanFrom.trim().length > 320) {
           set.status = 400;
           return { success: false, error: "from exceeds maximum length of 320 characters" };
         }
@@ -146,7 +153,7 @@ export const v2MailEndpoints = async (app: any) => {
               subject,
               text: cleanText,
               html: cleanHtml,
-              from: body.from?.trim() || undefined,
+              from: cleanFrom?.trim() || undefined,
             },
             { idempotencyKey },
           );

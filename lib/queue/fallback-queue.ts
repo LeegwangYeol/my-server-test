@@ -186,31 +186,39 @@ export function extractRetryAfterMs(err: unknown): number | undefined {
     anyErr.response?.headers?.["retry-after"] ??
     anyErr.response?.headers?.["Retry-After"];
 
+  const MAX_RETRY_AFTER_MS = 3_600_000;
   if (typeof rawHeader === "number" && Number.isFinite(rawHeader)) {
     if (rawHeader <= 0) return undefined;
     if (anyErr.retryAfterMs !== undefined || anyErr.retryAfterSeconds !== undefined) {
-      return Math.ceil(rawHeader);
+      return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(rawHeader));
     }
     if (rawHeader > 1_000_000_000_000) {
       const delta = rawHeader - Date.now();
-      return delta > 0 ? Math.ceil(delta) : undefined;
+      return delta > 0 ? Math.min(MAX_RETRY_AFTER_MS, Math.ceil(delta)) : undefined;
     }
     if (rawHeader > 1_000_000_000) {
       const delta = rawHeader * 1000 - Date.now();
-      return delta > 0 ? Math.ceil(delta) : undefined;
+      return delta > 0 ? Math.min(MAX_RETRY_AFTER_MS, Math.ceil(delta)) : undefined;
     }
-    return rawHeader > 1000 ? Math.ceil(rawHeader) : Math.ceil(rawHeader * 1000);
+    return Math.min(
+      MAX_RETRY_AFTER_MS,
+      rawHeader > 1000 ? Math.ceil(rawHeader) : Math.ceil(rawHeader * 1000),
+    );
   }
   if (typeof rawHeader === "string") {
     const trimmed = rawHeader.trim();
     if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(trimmed)) {
       const sec = parseFloat(trimmed);
       if (!isNaN(sec) && Number.isFinite(sec) && sec > 0) {
+        if (sec > 1_000_000_000_000) {
+          const delta = sec - Date.now();
+          return delta > 0 ? Math.min(MAX_RETRY_AFTER_MS, Math.ceil(delta)) : undefined;
+        }
         if (sec > 1_000_000_000) {
           const delta = sec * 1000 - Date.now();
-          return delta > 0 ? Math.ceil(delta) : undefined;
+          return delta > 0 ? Math.min(MAX_RETRY_AFTER_MS, Math.ceil(delta)) : undefined;
         }
-        return Math.ceil(sec * 1000);
+        return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(sec * 1000));
       }
       return undefined;
     }

@@ -409,13 +409,16 @@ export class MemoryKeyStore implements IKeyStore {
       if (record.state !== 'EXHAUSTED' && record.state !== 'DISABLED') {
         record.consecutiveFailures++;
         const backoffMs = cooldown > 0 && Number.isFinite(cooldown) ? cooldown : 2500;
+        const prevCd = record.cooldownUntil;
         if (
           record.state === 'WARMUP' ||
           record.state === 'TRANSIENT_BACKOFF' ||
-          (record.consecutiveFailures >= 3 && record.state === 'ACTIVE')
+          (record.consecutiveFailures >= 3 &&
+            (record.state === 'ACTIVE' ||
+              (record.state === 'RATE_LIMITED' && now >= prevCd)))
         ) {
           record.state = 'TRANSIENT_BACKOFF';
-          record.cooldownUntil = Math.max(record.cooldownUntil, now + backoffMs);
+          record.cooldownUntil = Math.max(prevCd, now + backoffMs);
           record.canaryToken = undefined;
         }
         record.lastStatusCode = statusCode;

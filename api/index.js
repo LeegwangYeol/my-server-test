@@ -701829,31 +701829,39 @@ function extractRetryAfterMs(err) {
   if (!err || typeof err !== "object") return void 0;
   const anyErr = err;
   const rawHeader = anyErr.retryAfterMs ?? (typeof anyErr.retryAfterSeconds === "number" && anyErr.retryAfterSeconds > 0 ? anyErr.retryAfterSeconds * 1e3 : void 0) ?? anyErr.retry_after ?? anyErr.retryAfter ?? anyErr.response?.data?.retry_after ?? anyErr.response?.data?.retryAfter ?? anyErr.headers?.get?.("retry-after") ?? anyErr.headers?.get?.("Retry-After") ?? anyErr.headers?.["retry-after"] ?? anyErr.headers?.["Retry-After"] ?? anyErr.response?.headers?.get?.("retry-after") ?? anyErr.response?.headers?.get?.("Retry-After") ?? anyErr.response?.headers?.["retry-after"] ?? anyErr.response?.headers?.["Retry-After"];
+  const MAX_RETRY_AFTER_MS = 36e5;
   if (typeof rawHeader === "number" && Number.isFinite(rawHeader)) {
     if (rawHeader <= 0) return void 0;
     if (anyErr.retryAfterMs !== void 0 || anyErr.retryAfterSeconds !== void 0) {
-      return Math.ceil(rawHeader);
+      return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(rawHeader));
     }
     if (rawHeader > 1e12) {
       const delta = rawHeader - Date.now();
-      return delta > 0 ? Math.ceil(delta) : void 0;
+      return delta > 0 ? Math.min(MAX_RETRY_AFTER_MS, Math.ceil(delta)) : void 0;
     }
     if (rawHeader > 1e9) {
       const delta = rawHeader * 1e3 - Date.now();
-      return delta > 0 ? Math.ceil(delta) : void 0;
+      return delta > 0 ? Math.min(MAX_RETRY_AFTER_MS, Math.ceil(delta)) : void 0;
     }
-    return rawHeader > 1e3 ? Math.ceil(rawHeader) : Math.ceil(rawHeader * 1e3);
+    return Math.min(
+      MAX_RETRY_AFTER_MS,
+      rawHeader > 1e3 ? Math.ceil(rawHeader) : Math.ceil(rawHeader * 1e3)
+    );
   }
   if (typeof rawHeader === "string") {
     const trimmed = rawHeader.trim();
     if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(trimmed)) {
       const sec = parseFloat(trimmed);
       if (!isNaN(sec) && Number.isFinite(sec) && sec > 0) {
+        if (sec > 1e12) {
+          const delta = sec - Date.now();
+          return delta > 0 ? Math.min(MAX_RETRY_AFTER_MS, Math.ceil(delta)) : void 0;
+        }
         if (sec > 1e9) {
           const delta = sec * 1e3 - Date.now();
-          return delta > 0 ? Math.ceil(delta) : void 0;
+          return delta > 0 ? Math.min(MAX_RETRY_AFTER_MS, Math.ceil(delta)) : void 0;
         }
-        return Math.ceil(sec * 1e3);
+        return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(sec * 1e3));
       }
       return void 0;
     }
@@ -702240,6 +702248,14 @@ function isBlockedPrivateOrInternalHost(rawHost, options) {
       const lo = parseInt(mappedHex[2], 16);
       return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
     }
+    const isatapHex = host.match(
+      /(?:::(?:0?200:)?|:(?:0+|0?200):)5efe:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
+    );
+    if (isatapHex) {
+      const hi = parseInt(isatapHex[1], 16);
+      const lo = parseInt(isatapHex[2], 16);
+      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
+    }
   }
   return false;
 }
@@ -702311,6 +702327,23 @@ function sliceWellFormedUtf16(raw, maxUnits) {
     return sliced.slice(0, -1);
   }
   return sliced;
+}
+function redactSecrets(raw, maxChars = 300) {
+  const str = toWellFormedUtf16(typeof raw === "string" ? raw : String(raw ?? ""));
+  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(
+    /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    "[REDACTED]"
+  ).replace(
+    /(\b(?:x-api-key|apikey|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
+    "$1[REDACTED]"
+  ).replace(
+    /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
+    "$1[REDACTED]$2"
+  ).replace(
+    /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
+    "$1[REDACTED]"
+  ).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ").trim();
+  return redacted.length > maxChars ? `${sliceWellFormedUtf16(redacted, maxChars)}...` : redacted;
 }
 
 // src/endpoints/v1/youtube/yt-client.ts
@@ -702506,9 +702539,18 @@ var v1AuthCreate = (app) => {
         };
       }
       try {
-        const authState = JSON.parse(
-          Buffer.from(state, "base64").toString()
-        );
+        let authState;
+        try {
+          authState = JSON.parse(
+            Buffer.from(state, "base64").toString("utf8")
+          );
+        } catch {
+          set.status = 400;
+          return {
+            success: false,
+            message: "\uC720\uD6A8\uD558\uC9C0 \uC54A\uC740 \uC778\uC99D \uC0C1\uD0DC(state) \uC815\uBCF4\uC785\uB2C8\uB2E4."
+          };
+        }
         const cid = typeof authState?.clientId === "string" ? authState.clientId.trim() : "";
         const csec = typeof authState?.clientSecret === "string" ? authState.clientSecret.trim() : "";
         const ruri = typeof authState?.redirectUri === "string" ? authState.redirectUri.trim() : "";
@@ -712292,8 +712334,10 @@ var OpenAICompatibleProvider = class {
     } catch {
       throw new Error(`[${opts.name}] invalid baseUrl: "${trimmedBase.slice(0, 100)}"`);
     }
-    if (parsedBase.protocol !== "http:" && parsedBase.protocol !== "https:" || !parsedBase.hostname) {
-      throw new Error(`[${opts.name}] baseUrl must use http:// or https://`);
+    if (parsedBase.protocol !== "http:" && parsedBase.protocol !== "https:" || !parsedBase.hostname || parsedBase.username || parsedBase.password || parsedBase.search || parsedBase.hash) {
+      throw new Error(
+        `[${opts.name}] baseUrl must use http:// or https:// without embedded credentials, query, or hash`
+      );
     }
     this.baseUrl = trimmedBase;
     const normalizedKey = String(opts.apiKey ?? "").trim().replace(/^bearer\s+/i, "").trim();
@@ -712410,9 +712454,17 @@ var OpenAICompatibleProvider = class {
     };
     try {
       while (true) {
-        if (signal?.aborted) break;
+        if (signal?.aborted) {
+          if (isDeadlineTimeoutSignal(signal)) {
+            throw signalAbortError(signal, "SSE stream");
+          }
+          break;
+        }
         const { value, done } = await readChunkWithTimeout();
         if (done) {
+          if (signal?.aborted && isDeadlineTimeoutSignal(signal)) {
+            throw signalAbortError(signal, "SSE stream");
+          }
           buffer += decoder.decode();
           if (buffer.trim()) {
             const tailLine = buffer.trim();
@@ -712541,7 +712593,7 @@ var OpenAICompatibleProvider = class {
       if (signal) {
         if (signal.aborted) {
           clearTimeout(timer);
-          throw abortError();
+          throw signalAbortError(signal, "handshake");
         }
         signal.addEventListener("abort", onClientAbort, { once: true });
       }
@@ -712566,7 +712618,10 @@ var OpenAICompatibleProvider = class {
         clearTimeout(timer);
       } catch (err) {
         cleanupAttempt();
-        if (signal?.aborted || !timedOut && isAbortError(err)) {
+        if (signal?.aborted) {
+          throw signalAbortError(signal, "handshake");
+        }
+        if (!timedOut && isAbortError(err)) {
           throw err;
         }
         if (attempt >= maxRetries) {
@@ -712589,7 +712644,7 @@ var OpenAICompatibleProvider = class {
           cleanupAttempt();
           void resp.body?.cancel().catch(() => {
           });
-          throw abortError();
+          throw signalAbortError(signal, "handshake");
         }
         return { resp, cleanupAttempt };
       }
@@ -712726,12 +712781,28 @@ function envInt(name, fallback, min, max) {
 function isAbortError(err) {
   return typeof err === "object" && err !== null && err.name === "AbortError";
 }
+function isDeadlineTimeoutSignal(signal) {
+  if (!signal?.aborted) return false;
+  const reason = signal.reason;
+  return Boolean(
+    reason?.name === "TimeoutError" || typeof reason?.message === "string" && (reason.message.includes("timed out") || reason.message.includes("DEADLINE_TIMEOUT"))
+  );
+}
+function signalAbortError(signal, phase = "handshake") {
+  if (isDeadlineTimeoutSignal(signal)) {
+    return Object.assign(
+      new Error(`STREAM_TIMEOUT: Server deadline timed out during ${phase}`),
+      { name: "TimeoutError", statusCode: 504, code: "DEADLINE_TIMEOUT" }
+    );
+  }
+  return abortError();
+}
 function sleep4(ms, signal) {
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(abortError());
+    if (signal?.aborted) return reject(signalAbortError(signal, "retry backoff"));
     const onAbort = () => {
       clearTimeout(timer);
-      reject(abortError());
+      reject(signalAbortError(signal, "retry backoff"));
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
@@ -712884,6 +712955,14 @@ var HealthAndCooldownEngine = class {
       return val ?? null;
     };
     const now = nowMs;
+    const serverDateStr = getHeader("date");
+    let skew = 0;
+    if (serverDateStr) {
+      const parsedServerDate = Date.parse(serverDateStr);
+      if (!isNaN(parsedServerDate)) {
+        skew = parsedServerDate - now;
+      }
+    }
     const retryAfter = getHeader("retry-after");
     if (retryAfter) {
       const trimmed = retryAfter.trim();
@@ -712899,14 +712978,6 @@ var HealthAndCooldownEngine = class {
       if (this.isRfcOrIsoDateString(trimmed)) {
         const parsedDate = Date.parse(trimmed);
         if (!isNaN(parsedDate)) {
-          const serverDateStr = getHeader("date");
-          let skew = 0;
-          if (serverDateStr) {
-            const parsedServerDate = Date.parse(serverDateStr);
-            if (!isNaN(parsedServerDate)) {
-              skew = parsedServerDate - now;
-            }
-          }
           const diffMs = parsedDate - (now + skew);
           if (!isNaN(diffMs) && diffMs > 0) {
             return Math.min(
@@ -712923,7 +712994,7 @@ var HealthAndCooldownEngine = class {
       if (this.isRfcOrIsoDateString(trimmed)) {
         const isoParsed = Date.parse(trimmed);
         if (!isNaN(isoParsed)) {
-          const diffMs = isoParsed - now;
+          const diffMs = isoParsed - (now + skew);
           return Math.min(
             this.MAX_HEADER_COOLDOWN_MS,
             Math.max(1e3, (diffMs > 0 ? diffMs : 0) + this.getJitterMs(500, 1500))
@@ -712937,9 +713008,9 @@ var HealthAndCooldownEngine = class {
           if (resetVal < 1e5) {
             diffMs = resetVal * 1e3;
           } else if (resetVal < 1e10) {
-            diffMs = resetVal * 1e3 - now;
+            diffMs = resetVal * 1e3 - (now + skew);
           } else {
-            diffMs = resetVal - now;
+            diffMs = resetVal - (now + skew);
           }
           if (!isNaN(diffMs) && diffMs > 0) {
             return Math.min(
@@ -713084,7 +713155,7 @@ async function readBoundedErrorBody(response, maxBytes, attemptSignal) {
   }
   return text;
 }
-function isDeadlineTimeoutSignal(signal) {
+function isDeadlineTimeoutSignal2(signal) {
   if (!signal?.aborted) return false;
   const reason = signal.reason;
   return Boolean(
@@ -713130,7 +713201,7 @@ async function executeWithResilientFailover(keyStore, keyConfigMap, requestFacto
   while (attempt < maxAttempts && loopGuard < maxLoopIterations) {
     loopGuard++;
     if (clientSignal?.aborted) {
-      if (isDeadlineTimeoutSignal(clientSignal)) {
+      if (isDeadlineTimeoutSignal2(clientSignal)) {
         throw createDeadlineTimeoutError(
           "DEADLINE_TIMEOUT: Server deadline timed out before handshake completed."
         );
@@ -713185,7 +713256,7 @@ async function executeWithResilientFailover(keyStore, keyConfigMap, requestFacto
         if (clientSignal?.aborted) {
           void response.body?.cancel().catch(() => {
           });
-          if (isDeadlineTimeoutSignal(clientSignal)) {
+          if (isDeadlineTimeoutSignal2(clientSignal)) {
             await keyStore.releaseKey(keyId, leaseToken, 504, 2e3, "Server deadline timed out");
             throw createDeadlineTimeoutError(
               "DEADLINE_TIMEOUT: Server deadline timed out during handshake."
@@ -713203,7 +713274,7 @@ async function executeWithResilientFailover(keyStore, keyConfigMap, requestFacto
         if (clientSignal?.aborted) {
           void response.body?.cancel().catch(() => {
           });
-          if (isDeadlineTimeoutSignal(clientSignal)) {
+          if (isDeadlineTimeoutSignal2(clientSignal)) {
             await keyStore.releaseKey(keyId, leaseToken, 504, 2e3, "Server deadline timed out");
             throw createDeadlineTimeoutError(
               "DEADLINE_TIMEOUT: Server deadline timed out during handshake."
@@ -713293,7 +713364,7 @@ async function executeWithResilientFailover(keyStore, keyConfigMap, requestFacto
       if (networkErr?.code === "DEADLINE_TIMEOUT" || networkErr?.code === "CLIENT_ABORTED") {
         throw networkErr;
       }
-      if (isDeadlineTimeoutSignal(clientSignal)) {
+      if (isDeadlineTimeoutSignal2(clientSignal)) {
         await keyStore.releaseKey(
           keyId,
           leaseToken,
@@ -713641,9 +713712,10 @@ var MemoryKeyStore = class {
       if (record.state !== "EXHAUSTED" && record.state !== "DISABLED") {
         record.consecutiveFailures++;
         const backoffMs2 = cooldown > 0 && Number.isFinite(cooldown) ? cooldown : 2500;
-        if (record.state === "WARMUP" || record.state === "TRANSIENT_BACKOFF" || record.consecutiveFailures >= 3 && record.state === "ACTIVE") {
+        const prevCd = record.cooldownUntil;
+        if (record.state === "WARMUP" || record.state === "TRANSIENT_BACKOFF" || record.consecutiveFailures >= 3 && (record.state === "ACTIVE" || record.state === "RATE_LIMITED" && now >= prevCd)) {
           record.state = "TRANSIENT_BACKOFF";
-          record.cooldownUntil = Math.max(record.cooldownUntil, now + backoffMs2);
+          record.cooldownUntil = Math.max(prevCd, now + backoffMs2);
           record.canaryToken = void 0;
         }
         record.lastStatusCode = statusCode;
@@ -714805,6 +714877,9 @@ var UpstashRedisKeyStore = class {
     let l1CanaryGraduatedOnRelease = false;
     const hadPendingCanaryGrad = statusCode === 200 && this.pendingCanaryGraduations.get(keyId) === leaseToken;
     try {
+      const preReleaseState = (await this.memoryFallback.getAllStates()).find(
+        (s) => s.id === keyId
+      );
       if (wasFailOpenLease && statusCode === 200) {
         l1CanaryGraduatedOnRelease = await this.memoryFallback.acknowledgeHandshake(
           keyId,
@@ -714814,6 +714889,7 @@ var UpstashRedisKeyStore = class {
       const allowFailOpenGrad = l1CanaryGraduatedOnRelease || hadPendingCanaryGrad;
       const safeStatus = typeof statusCode === "number" && Number.isFinite(statusCode) ? Math.trunc(statusCode) : 0;
       const safeCooldown = typeof cooldown === "number" && Number.isFinite(cooldown) && cooldown >= 0 ? Math.floor(cooldown) : 0;
+      const minConsecCount = safeStatus === 429 ? Math.max(1, Math.floor((preReleaseState?.consecutive429s ?? 0) + 1)) : safeStatus >= 500 || safeStatus === 408 || safeStatus === 0 && safeCooldown > 0 ? Math.max(1, Math.floor((preReleaseState?.consecutiveFailures ?? 0) + 1)) : 0;
       await this.evalLua(
         RELEASE_KEY_LUA,
         [`openrouter:key:${keyId}`],
@@ -714822,7 +714898,8 @@ var UpstashRedisKeyStore = class {
           safeStatus,
           safeCooldown,
           sliceWellFormedUtf16(errMsg, 200),
-          allowFailOpenGrad ? "1" : "0"
+          allowFailOpenGrad ? "1" : "0",
+          String(minConsecCount)
         ]
       );
       this.recordSuccess();
@@ -715017,6 +715094,15 @@ var UpstashRedisKeyStore = class {
             warmupFields.push("canary_token", st.canaryToken);
           }
           pipeline.push(["HSET", `openrouter:key:${st.id}`, ...warmupFields]);
+        } else if (st.status === "ACTIVE" && ((st.consecutiveFailures || 0) > 0 || (st.consecutive429s || 0) > 0)) {
+          pipeline.push([
+            "HSET",
+            `openrouter:key:${st.id}`,
+            "consecutive_failures",
+            String(Math.max(0, Math.floor(st.consecutiveFailures || 0))),
+            "consecutive_429s",
+            String(Math.max(0, Math.floor(st.consecutive429s || 0)))
+          ]);
         }
       }
       for (const [keyId, entries] of activeLeases.entries()) {
@@ -715331,6 +715417,17 @@ var UpstashRedisKeyStore = class {
               String(minConsecCount)
             ]
           );
+        } else if (st && st.status === "ACTIVE" && ((st.consecutiveFailures || 0) > 0 || (st.consecutive429s || 0) > 0)) {
+          await this.execPipeline([
+            [
+              "HSET",
+              `openrouter:key:${cdKeyId}`,
+              "consecutive_failures",
+              String(Math.max(0, Math.floor(st.consecutiveFailures || 0))),
+              "consecutive_429s",
+              String(Math.max(0, Math.floor(st.consecutive429s || 0)))
+            ]
+          ]);
         }
         this.pendingCooldownReconciliations.delete(cdKeyId);
       }
@@ -716072,7 +716169,10 @@ async function appendMessage(threadId, role, content, options) {
     }
     return execRes.success;
   } catch (err) {
-    console.error("[chat-store] appendMessage failed:", err?.message || err);
+    console.error(
+      "[chat-store] appendMessage failed:",
+      redactSecrets(err?.message || err)
+    );
     return false;
   }
 }
@@ -716461,7 +716561,10 @@ async function getWidget(id) {
             );
             continue;
           }
-          console.error("[widget-store] getWidget failed:", error.message);
+          console.error(
+            "[widget-store] getWidget failed:",
+            redactSecrets(error.message)
+          );
           if (cacheGeneration === startGen) {
             const stale = staleWidgetCache.get(trimmed);
             if (stale) return stale.row;
@@ -716492,7 +716595,10 @@ async function getWidget(id) {
           );
           continue;
         }
-        console.warn("[widget-store] getWidget skipped:", err?.message || err);
+        console.warn(
+          "[widget-store] getWidget skipped:",
+          redactSecrets(err?.message || err)
+        );
         if (cacheGeneration === startGen) {
           const stale = staleWidgetCache.get(trimmed);
           if (stale) return stale.row;
@@ -716655,8 +716761,11 @@ async function upsertWidget(input) {
           );
           continue;
         }
-        console.error("[widget-store] upsertWidget failed:", error.message);
-        return { row: null, error: error.message };
+        console.error(
+          "[widget-store] upsertWidget failed:",
+          redactSecrets(error.message)
+        );
+        return { row: null, error: redactSecrets(error.message) };
       }
       invalidateWidgetCache(id);
       return { row: normalizeRow(data) };
@@ -716667,7 +716776,7 @@ async function upsertWidget(input) {
         );
         continue;
       }
-      const msg = err?.message || String(err);
+      const msg = redactSecrets(err?.message || String(err));
       console.warn("[widget-store] upsertWidget skipped:", msg);
       return { row: null, error: msg };
     }
@@ -716760,21 +716869,7 @@ function timingSafeMatch(a, b) {
   return import_crypto9.default.timingSafeEqual(hashA, hashB);
 }
 function redactUpstreamLlmError(raw, maxChars = 300) {
-  const str = toWellFormedUtf16(typeof raw === "string" ? raw : String(raw ?? ""));
-  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(
-    /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
-    "[REDACTED]"
-  ).replace(
-    /(\b(?:x-api-key|apikey|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
-    "$1[REDACTED]"
-  ).replace(
-    /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
-    "$1[REDACTED]$2"
-  ).replace(
-    /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
-    "$1[REDACTED]"
-  ).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ").trim();
-  return redacted.length > maxChars ? `${sliceWellFormedUtf16(redacted, maxChars)}...` : redacted;
+  return redactSecrets(raw, maxChars);
 }
 function requireAdmin(headers, set) {
   const expected = process.env.ADMIN_TOKEN?.trim();
@@ -717495,6 +717590,14 @@ var v2WidgetEndpoints = async (app) => {
                 code: "FAILOVER_EXHAUSTED"
               };
             }
+            if (!request?.signal?.aborted && (err?.code === "DEADLINE_TIMEOUT" || err?.statusCode === 504 || err?.name === "TimeoutError")) {
+              set.status = 504;
+              return {
+                success: false,
+                error: redactUpstreamLlmError(err?.message) || "Upstream AI connection timed out.",
+                code: "DEADLINE_TIMEOUT"
+              };
+            }
             if (err?.name === "AbortError" || abortController.signal.aborted || err?.statusCode === 499 || err?.code === "CLIENT_ABORTED") {
               set.status = 499;
               return { success: false, error: "Client aborted request." };
@@ -717776,7 +717879,7 @@ var v2WidgetEndpoints = async (app) => {
         return {
           success: !!result.row,
           widget: result.row,
-          error: result.error
+          error: result.error !== void 0 ? redactUpstreamLlmError(result.error) : void 0
         };
       },
       {
@@ -717818,7 +717921,7 @@ var v2WidgetEndpoints = async (app) => {
               error: `unknown field '${unknownKeys[0]}' in /v2/admin/db/migrate (use 'dryRun')`
             };
           }
-          if (body.dryRun !== void 0 && body.dryRun !== null && typeof body.dryRun !== "boolean") {
+          if (body.dryRun !== void 0 && typeof body.dryRun !== "boolean") {
             set.status = 400;
             return { success: false, error: "dryRun must be a boolean" };
           }
@@ -718533,11 +718636,12 @@ var v2MailEndpoints = async (app) => {
           set.status = 400;
           return { success: false, error: "subject exceeds maximum length of 1000 characters" };
         }
-        if (/[\r\n\x00-\x1f\x7f]/.test(subject) || body?.from && /[\r\n\x00-\x1f\x7f]/.test(body.from)) {
+        const cleanFrom = typeof body?.from === "string" ? toWellFormedUtf16(body.from) : void 0;
+        if (/[\r\n\x00-\x1f\x7f]/.test(subject) || cleanFrom && /[\r\n\x00-\x1f\x7f]/.test(cleanFrom)) {
           set.status = 400;
           return { success: false, error: "invalid header characters (CRLF prohibited)" };
         }
-        if (body?.from && body.from.trim().length > 320) {
+        if (cleanFrom && cleanFrom.trim().length > 320) {
           set.status = 400;
           return { success: false, error: "from exceeds maximum length of 320 characters" };
         }
@@ -718577,7 +718681,7 @@ var v2MailEndpoints = async (app) => {
               subject,
               text: cleanText,
               html: cleanHtml,
-              from: body.from?.trim() || void 0
+              from: cleanFrom?.trim() || void 0
             },
             { idempotencyKey }
           );
@@ -718675,14 +718779,58 @@ var DEFAULT_API_URL = "https://api.pushbullet.com";
 var DEFAULT_TIMEOUT_MS = 5e3;
 var RETRYABLE_PUSHBULLET_STATUS = /* @__PURE__ */ new Set([429, 502, 503, 504]);
 var MAX_PUSHBULLET_WAIT_MS = 2500;
+var MAX_PUSHBULLET_HEADER_COOLDOWN_MS = 36e5;
+var MAX_PUSHBULLET_JSON_BYTES = 256 * 1024;
+var IDEN_CACHE_TTL_MS = 10 * 60 * 1e3;
+async function readBoundedPushbulletJson(res) {
+  if (!res.body) return void 0;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        text += decoder.decode();
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > MAX_PUSHBULLET_JSON_BYTES) {
+          await reader.cancel().catch(() => {
+          });
+          return void 0;
+        }
+        text += decoder.decode(value, { stream: true });
+      }
+    }
+    return text ? JSON.parse(text) : void 0;
+  } catch {
+    return void 0;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+    }
+  }
+}
 function parsePushbulletRetryMs(headers) {
+  const serverDate = headers.get("date")?.trim();
+  let skew = 0;
+  if (serverDate) {
+    const parsedServer = Date.parse(serverDate);
+    if (!Number.isNaN(parsedServer)) {
+      skew = parsedServer - Date.now();
+    }
+  }
   const retryAfter = headers.get("retry-after")?.trim();
   if (retryAfter) {
     if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(retryAfter)) {
       const sec = parseFloat(retryAfter);
       if (Number.isFinite(sec) && sec >= 0) {
         return Math.min(
-          36e5,
+          MAX_PUSHBULLET_HEADER_COOLDOWN_MS,
           Math.ceil(sec * 1e3) + 100 + Math.floor(Math.random() * 250)
         );
       }
@@ -718691,18 +718839,10 @@ function parsePushbulletRetryMs(headers) {
     if (Number.isNaN(Number(retryAfter)) && !/^[\d.+-]+$/.test(retryAfter) && (/[a-zA-Z]{3}/.test(retryAfter) || /^\d{4}-\d{2}-\d{2}[T\s]/i.test(retryAfter))) {
       const parsedDate = Date.parse(retryAfter);
       if (!Number.isNaN(parsedDate)) {
-        const serverDate = headers.get("date")?.trim();
-        let skew = 0;
-        if (serverDate) {
-          const parsedServer = Date.parse(serverDate);
-          if (!Number.isNaN(parsedServer)) {
-            skew = parsedServer - Date.now();
-          }
-        }
         const diff = parsedDate - (Date.now() + skew);
         if (diff > 0) {
           return Math.min(
-            36e5,
+            MAX_PUSHBULLET_HEADER_COOLDOWN_MS,
             Math.ceil(diff) + 100 + Math.floor(Math.random() * 250)
           );
         }
@@ -718711,11 +718851,15 @@ function parsePushbulletRetryMs(headers) {
   }
   const reset = headers.get("x-ratelimit-reset")?.trim();
   if (reset && /^\d+$/.test(reset)) {
-    const epochSec = parseInt(reset, 10);
-    if (Number.isFinite(epochSec) && epochSec > 1e9) {
-      const diff = epochSec * 1e3 - Date.now();
+    const resetVal = Number(reset);
+    if (Number.isFinite(resetVal) && resetVal > 1e9) {
+      const targetMs = resetVal >= 1e10 ? resetVal : resetVal * 1e3;
+      const diff = targetMs - (Date.now() + skew);
       if (diff > 0) {
-        return Math.ceil(diff) + 100 + Math.floor(Math.random() * 250);
+        return Math.min(
+          MAX_PUSHBULLET_HEADER_COOLDOWN_MS,
+          Math.ceil(diff) + 100 + Math.floor(Math.random() * 250)
+        );
       }
     }
   }
@@ -718758,14 +718902,20 @@ function isPushbulletConfigured() {
 var MAX_IDEN_CACHE_ENTRIES = 100;
 var idenCache = /* @__PURE__ */ new Map();
 var inflightIdenLookups = /* @__PURE__ */ new Map();
+function buildIdenCacheKey(base, token, conf) {
+  return `${conf.mode}:${token}:${conf.nickname?.toLowerCase() ?? ""}:${base}`;
+}
 async function resolveDeviceIden(base, token, conf, maxRetriesOverride) {
   if (conf.iden) return conf.iden;
-  const cacheKey = `${conf.mode}:${token}:${conf.nickname?.toLowerCase() ?? ""}:${base}`;
+  const cacheKey = buildIdenCacheKey(base, token, conf);
   const cached2 = idenCache.get(cacheKey);
   if (cached2) {
+    if (cached2.expiresAt > Date.now()) {
+      idenCache.delete(cacheKey);
+      idenCache.set(cacheKey, cached2);
+      return cached2.iden;
+    }
     idenCache.delete(cacheKey);
-    idenCache.set(cacheKey, cached2);
-    return cached2;
   }
   if (!conf.nickname) {
     throw new Error(
@@ -718798,7 +718948,7 @@ async function resolveDeviceIden(base, token, conf, maxRetriesOverride) {
       throw wrappedError;
     }
     if (!res.ok) {
-      const errorData = await res.json().catch(() => ({}));
+      const errorData = await readBoundedPushbulletJson(res) ?? {};
       const msg = errorData?.error?.message || `HTTP ${res.status}`;
       const httpErr = new Error(
         `[${conf.mode}] Pushbullet \uAE30\uAE30 \uBAA9\uB85D \uC870\uD68C \uC2E4\uD328 (${msg})`
@@ -718810,7 +718960,7 @@ async function resolveDeviceIden(base, token, conf, maxRetriesOverride) {
       }
       throw httpErr;
     }
-    const data = await res.json().catch(() => ({}));
+    const data = await readBoundedPushbulletJson(res) ?? {};
     const match = (data.devices ?? []).find(
       (d) => d.active && d.nickname?.toLowerCase() === conf.nickname.toLowerCase()
     );
@@ -718821,10 +718971,19 @@ async function resolveDeviceIden(base, token, conf, maxRetriesOverride) {
       );
     }
     if (idenCache.size >= MAX_IDEN_CACHE_ENTRIES) {
-      const oldestKey = idenCache.keys().next().value;
-      if (oldestKey !== void 0) idenCache.delete(oldestKey);
+      const now = Date.now();
+      for (const [k, v] of idenCache.entries()) {
+        if (v.expiresAt <= now) idenCache.delete(k);
+      }
+      if (idenCache.size >= MAX_IDEN_CACHE_ENTRIES) {
+        const oldestKey = idenCache.keys().next().value;
+        if (oldestKey !== void 0) idenCache.delete(oldestKey);
+      }
     }
-    idenCache.set(cacheKey, match.iden);
+    idenCache.set(cacheKey, {
+      iden: match.iden,
+      expiresAt: Date.now() + IDEN_CACHE_TTL_MS
+    });
     return match.iden;
   })().finally(() => {
     if (inflightIdenLookups.get(cacheKey) === lookupPromise) {
@@ -718885,15 +719044,14 @@ async function sendViaPushbullet({
       },
       maxRetries
     );
-    let raw;
-    try {
-      raw = await res.json();
-    } catch {
-    }
+    const raw = await readBoundedPushbulletJson(res);
     const parsed = raw;
     let errorMessage;
     let retryAfterSeconds;
     if (!res.ok) {
+      if (!conf.iden && conf.nickname && (res.status === 400 || res.status === 404)) {
+        idenCache.delete(buildIdenCacheKey(base, conf.token, conf));
+      }
       if (parsed?.error?.message) {
         errorMessage = parsed.error.message;
       } else {
@@ -718901,7 +719059,7 @@ async function sendViaPushbullet({
       }
       if (res.status === 429) {
         const retryMs = parsePushbulletRetryMs(res.headers);
-        retryAfterSeconds = retryMs ? Math.max(1, Math.ceil(retryMs / 1e3)) : 5;
+        retryAfterSeconds = retryMs ? Math.max(1, Math.min(3600, Math.ceil(retryMs / 1e3))) : 5;
       }
     }
     return {
@@ -719551,7 +719709,10 @@ var v2LlmEndpoints = async (app) => {
           }
           for (const res of results) {
             if (!res.ok || !res.dataUri) {
-              console.warn("[v2/admin/llm/generate] skipped unreachable image:", res.error);
+              console.warn(
+                "[v2/admin/llm/generate] skipped unreachable image:",
+                redactUpstreamLlmError(res.error ?? "unknown")
+              );
               continue;
             }
             const nextBytes = res.byteLength ?? 0;
@@ -720265,8 +720426,10 @@ function inspectRootJsonObject(text, reqPath = "/v2/ask") {
   let structuralWsChars = 0;
   let messageRawChars = 0;
   let widgetIdRawChars = 0;
+  let threadIdRawChars = 0;
   let accessTokenRawChars = 0;
   let maxKnownAuxRawChars = 0;
+  let totalKnownAuxRawChars = 0;
   let unknownRawChars = 0;
   const len = text.length;
   let i = 0;
@@ -720302,8 +720465,10 @@ function inspectRootJsonObject(text, reqPath = "/v2/ask") {
       structuralWsChars,
       messageRawChars: 0,
       widgetIdRawChars: 0,
+      threadIdRawChars: 0,
       accessTokenRawChars: 0,
       maxKnownAuxRawChars: 0,
+      totalKnownAuxRawChars: 0,
       unknownRawChars: 0,
       duplicateValues,
       objectFieldSpans
@@ -720391,10 +720556,16 @@ function inspectRootJsonObject(text, reqPath = "/v2/ask") {
       if (rawValSpan > accessTokenRawChars) {
         accessTokenRawChars = rawValSpan;
       }
-    } else if (isView && keyName === "threadId" || isAsk && (keyName === "threadId" || keyName === "browserInfo" || keyName === "search")) {
+    } else if ((isView || isAsk) && keyName === "threadId") {
+      if (rawValSpan > threadIdRawChars) {
+        threadIdRawChars = rawValSpan;
+      }
+      totalKnownAuxRawChars += rawValSpan;
+    } else if (isAsk && (keyName === "browserInfo" || keyName === "search")) {
       if (rawValSpan > maxKnownAuxRawChars) {
         maxKnownAuxRawChars = rawValSpan;
       }
+      totalKnownAuxRawChars += rawValSpan;
     } else {
       unknownRawChars += keyEnd - keyStart + valNonWsSpan;
     }
@@ -720424,8 +720595,10 @@ function inspectRootJsonObject(text, reqPath = "/v2/ask") {
     structuralWsChars,
     messageRawChars,
     widgetIdRawChars,
+    threadIdRawChars,
     accessTokenRawChars,
     maxKnownAuxRawChars,
+    totalKnownAuxRawChars,
     unknownRawChars,
     duplicateValues,
     objectFieldSpans
@@ -720809,8 +720982,10 @@ var createApp = async (serverless = false) => {
           structuralWsChars,
           messageRawChars,
           widgetIdRawChars,
+          threadIdRawChars,
           accessTokenRawChars,
           maxKnownAuxRawChars,
+          totalKnownAuxRawChars,
           unknownRawChars,
           duplicateValues,
           objectFieldSpans
@@ -720818,11 +720993,16 @@ var createApp = async (serverless = false) => {
         const maxRootProps = reqPath === "/v2/ask" ? 32 : 12;
         const messageRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16e3;
         const widgetIdRawLimit = reqPath === "/v2/widget/view" ? 2500 : 4200;
+        const threadIdRawLimit = 2500;
         const accessTokenRawLimit = reqPath === "/v2/widget/view" ? 2500 : 8e3;
-        const auxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 6e3;
+        const auxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 3e3;
+        const totalAuxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 6500;
         const unknownRawLimit = 2100;
-        const askMsgHandlesLimit = reqPath === "/v2/ask" && typeof parsed.message === "string" && parsed.message.length > 4e3;
-        if (rootPropCount > maxRootProps || protoPayloadChars > protoLimit || structuralWsChars > 2e3 || widgetIdRawChars > widgetIdRawLimit || accessTokenRawChars > accessTokenRawLimit || !askMsgHandlesLimit && messageRawChars > messageRawLimit || maxKnownAuxRawChars > auxRawLimit || reqPath !== "/v2/ask" && unknownRawChars > unknownRawLimit) {
+        const recObj = parsed;
+        const askMsgHandlesLimit = reqPath === "/v2/ask" && typeof recObj.message === "string" && recObj.message.length > 4e3;
+        const threadIdHandlesLimit = recObj.threadId !== void 0 && recObj.threadId !== null && (typeof recObj.threadId === "string" ? recObj.threadId.length > 2e3 : (objectFieldSpans.threadId ?? 0) > 2e3);
+        const askAuxHandlesLimit = reqPath === "/v2/ask" && (typeof recObj.browserInfo === "string" && recObj.browserInfo.length > 2e3 || typeof recObj.browserInfo === "object" && recObj.browserInfo !== null && (objectFieldSpans.browserInfo ?? 0) > 2e3 || typeof recObj.search === "string" && recObj.search.length > 2e3 || typeof recObj.search === "object" && recObj.search !== null && (objectFieldSpans.search ?? 0) > 2e3);
+        if (rootPropCount > maxRootProps || protoPayloadChars > protoLimit || structuralWsChars > 2e3 || widgetIdRawChars > widgetIdRawLimit || !threadIdHandlesLimit && threadIdRawChars > threadIdRawLimit || accessTokenRawChars > accessTokenRawLimit || !askMsgHandlesLimit && messageRawChars > messageRawLimit || !askAuxHandlesLimit && maxKnownAuxRawChars > auxRawLimit || !threadIdHandlesLimit && !askAuxHandlesLimit && totalKnownAuxRawChars > totalAuxRawLimit || reqPath !== "/v2/ask" && unknownRawChars > unknownRawLimit) {
           throw new Error("PAYLOAD_TOO_LARGE");
         }
         for (const spanKey of Object.keys(objectFieldSpans)) {
@@ -720855,6 +721035,20 @@ var createApp = async (serverless = false) => {
             rec[dupKey] = vals;
           }
         }
+      } else if (reqPath === "/v2/admin/db/migrate") {
+        if (text.length > 4e3) {
+          throw new Error("PAYLOAD_TOO_LARGE");
+        }
+        const { duplicateValues } = inspectRootJsonObject(text, reqPath);
+        if (duplicateValues.size > 0) {
+          const rec = parsed;
+          for (const [dupKey, vals] of duplicateValues.entries()) {
+            if (dupKey === "__proto__" || dupKey === "constructor" || dupKey === "prototype") {
+              continue;
+            }
+            rec[dupKey] = vals;
+          }
+        }
       }
       return parsed;
     }
@@ -720876,7 +721070,6 @@ var createApp = async (serverless = false) => {
         request,
         isPublicWidgetPlain ? 16384 : MAX_REQUEST_BODY_SIZE
       );
-      if (!text) return void 0;
       return text;
     }
     if (mediaType === "application/x-www-form-urlencoded") {
@@ -720966,7 +721159,6 @@ var createApp = async (serverless = false) => {
         request,
         isPublicWidgetOther ? 16384 : MAX_REQUEST_BODY_SIZE
       );
-      if (!text) return void 0;
       return text;
     }
   }).use(

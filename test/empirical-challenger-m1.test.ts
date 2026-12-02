@@ -414,60 +414,60 @@ describe("Milestone 1 Empirical Challenger: Concurrency & Lease Invariants", () 
   describe("Invariant 4: Upstash REST Protocol & Pipeline Correctness", () => {
     test("mock Upstash REST pipeline executes ZREMRANGEBYSCORE and ZCARD faithfully", async () => {
       const mockZSet = new Map<string, number>(); // token -> score
-      const mockHashes = new Map<string, Record<string, string>>();
+      const mockBaseUrl = "https://mock-upstash-m1.local";
+      const origFetch = globalThis.fetch;
 
-      // Mock Bun HTTP server emulating Upstash REST
-      const mockServer = Bun.serve({
-        port: 0, // OS assigns ephemeral port
-        async fetch(req) {
-          const url = new URL(req.url);
+      // Hermetic in-memory Upstash REST emulator (immune to outbound HTTP_PROXY restrictions)
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(String(input), init);
+        const url = new URL(req.url);
+        if (url.origin !== mockBaseUrl) {
+          return origFetch(input, init);
+        }
 
-          if (url.pathname === "/pipeline") {
-            const commands = (await req.json()) as any[][];
-            const responses: any[] = [];
+        if (url.pathname === "/pipeline") {
+          const commands = (await req.json()) as any[][];
+          const responses: any[] = [];
 
-            for (const cmd of commands) {
-              const op = cmd[0].toUpperCase();
-              if (op === "ZREMRANGEBYSCORE") {
-                const zsetKey = cmd[1];
-                const min = cmd[2];
-                const max = Number(cmd[3]);
-                let pruned = 0;
-                for (const [member, score] of mockZSet.entries()) {
-                  if (score <= max) {
-                    mockZSet.delete(member);
-                    pruned++;
-                  }
+          for (const cmd of commands) {
+            const op = cmd[0].toUpperCase();
+            if (op === "ZREMRANGEBYSCORE") {
+              const max = Number(cmd[3]);
+              let pruned = 0;
+              for (const [member, score] of mockZSet.entries()) {
+                if (score <= max) {
+                  mockZSet.delete(member);
+                  pruned++;
                 }
-                responses.push({ result: pruned });
-              } else if (op === "ZCARD") {
-                responses.push({ result: mockZSet.size });
-              } else if (op === "HMGET") {
-                responses.push({ result: ["ACTIVE", "0", "0", "0", "0", "0"] });
-              } else if (op === "SADD" || op === "HSETNX") {
-                responses.push({ result: 1 });
-              } else {
-                responses.push({ result: "OK" });
               }
+              responses.push({ result: pruned });
+            } else if (op === "ZCARD") {
+              responses.push({ result: mockZSet.size });
+            } else if (op === "HMGET") {
+              responses.push({ result: ["ACTIVE", "0", "0", "0", "0", "0"] });
+            } else if (op === "SADD" || op === "HSETNX") {
+              responses.push({ result: 1 });
+            } else {
+              responses.push({ result: "OK" });
             }
-            return Response.json(responses);
           }
+          return Response.json(responses);
+        }
 
-          if (url.pathname === "/eval") {
-            // Emulate RESERVE_KEY_LUA
-            const [script, keyCount, ...rest] = (await req.json()) as any[];
-            const token = `key-upstash:${Date.now()}:${Math.floor(Math.random() * 10000)}`;
-            mockZSet.set(token, Date.now() + 45_000);
-            return Response.json({ result: ["key-upstash", token] });
-          }
+        if (url.pathname === "/eval") {
+          // Emulate RESERVE_KEY_LUA
+          await req.json();
+          const token = `key-upstash:${Date.now()}:${Math.floor(Math.random() * 10000)}`;
+          mockZSet.set(token, Date.now() + 45_000);
+          return Response.json({ result: ["key-upstash", token] });
+        }
 
-          return Response.json({ result: "OK" });
-        },
-      });
+        return Response.json({ result: "OK" });
+      }) as any;
 
       try {
         const upstashStore = new UpstashRedisKeyStore(
-          `http://localhost:${mockServer.port}`,
+          mockBaseUrl,
           "mock-token",
           { timeoutMs: 1000 }
         );
@@ -498,7 +498,7 @@ describe("Milestone 1 Empirical Challenger: Concurrency & Lease Invariants", () 
         expect(prunedCount).toBe(1);
         expect(mockZSet.size).toBe(1);
       } finally {
-        mockServer.stop();
+        globalThis.fetch = origFetch;
       }
     });
   });

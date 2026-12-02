@@ -548,7 +548,10 @@ export const v2LlmEndpoints = async (app: any) => {
 
           for (const res of results) {
             if (!res.ok || !res.dataUri) {
-              console.warn("[v2/admin/llm/generate] skipped unreachable image:", res.error);
+              console.warn(
+                "[v2/admin/llm/generate] skipped unreachable image:",
+                redactUpstreamLlmError(res.error ?? "unknown"),
+              );
               continue;
             }
             const nextBytes = res.byteLength ?? 0;

@@ -9,7 +9,7 @@
  */
 
 import { supabaseUntyped } from "./supabase/client";
-import { sliceWellFormedUtf16, toWellFormedUtf16 } from "./url-guard";
+import { redactSecrets, sliceWellFormedUtf16, toWellFormedUtf16 } from "./url-guard";
 
 export type ChatRole = "system" | "user" | "assistant";
 
@@ -382,7 +382,10 @@ export async function appendMessage(
 
     return execRes.success;
   } catch (err: any) {
-    console.error("[chat-store] appendMessage failed:", err?.message || err);
+    console.error(
+      "[chat-store] appendMessage failed:",
+      redactSecrets(err?.message || err),
+    );
     return false;
   }
 }

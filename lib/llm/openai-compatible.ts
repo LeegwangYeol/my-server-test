@@ -62,9 +62,15 @@ export class OpenAICompatibleProvider implements LLMProvider {
     }
     if (
       (parsedBase.protocol !== "http:" && parsedBase.protocol !== "https:") ||
-      !parsedBase.hostname
+      !parsedBase.hostname ||
+      parsedBase.username ||
+      parsedBase.password ||
+      parsedBase.search ||
+      parsedBase.hash
     ) {
-      throw new Error(`[${opts.name}] baseUrl must use http:// or https://`);
+      throw new Error(
+        `[${opts.name}] baseUrl must use http:// or https:// without embedded credentials, query, or hash`,
+      );
     }
     this.baseUrl = trimmedBase;
     const normalizedKey = String(opts.apiKey ?? "")
@@ -209,9 +215,17 @@ export class OpenAICompatibleProvider implements LLMProvider {
 
     try {
       while (true) {
-        if (signal?.aborted) break;
+        if (signal?.aborted) {
+          if (isDeadlineTimeoutSignal(signal)) {
+            throw signalAbortError(signal, "SSE stream");
+          }
+          break;
+        }
         const { value, done } = await readChunkWithTimeout();
         if (done) {
+          if (signal?.aborted && isDeadlineTimeoutSignal(signal)) {
+            throw signalAbortError(signal, "SSE stream");
+          }
           buffer += decoder.decode();
           if (buffer.trim()) {
             const tailLine = buffer.trim();
@@ -355,7 +369,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
       if (signal) {
         if (signal.aborted) {
           clearTimeout(timer);
-          throw abortError();
+          throw signalAbortError(signal, "handshake");
         }
         signal.addEventListener("abort", onClientAbort, { once: true });
       }
@@ -382,8 +396,11 @@ export class OpenAICompatibleProvider implements LLMProvider {
         clearTimeout(timer);
       } catch (err) {
         cleanupAttempt();
-        // 취소는 재시도 대상이 아니다. 네트워크 오류 또는 핸드셰이크 타임아웃만 한정 재시도.
-        if (signal?.aborted || (!timedOut && isAbortError(err))) {
+        // 취소 또는 서버 데드라인 만료는 재시도 대상이 아니다. 네트워크 오류 또는 핸드셰이크 타임아웃만 한정 재시도.
+        if (signal?.aborted) {
+          throw signalAbortError(signal, "handshake");
+        }
+        if (!timedOut && isAbortError(err)) {
           throw err;
         }
         if (attempt >= maxRetries) {
@@ -409,7 +426,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
         if (signal?.aborted) {
           cleanupAttempt();
           void resp.body?.cancel().catch(() => {});
-          throw abortError();
+          throw signalAbortError(signal, "handshake");
         }
         return { resp, cleanupAttempt };
       }
@@ -598,12 +615,33 @@ function isAbortError(err: unknown): boolean {
   );
 }
 
+function isDeadlineTimeoutSignal(signal?: AbortSignal): boolean {
+  if (!signal?.aborted) return false;
+  const reason = signal.reason;
+  return Boolean(
+    reason?.name === "TimeoutError" ||
+      (typeof reason?.message === "string" &&
+        (reason.message.includes("timed out") ||
+          reason.message.includes("DEADLINE_TIMEOUT"))),
+  );
+}
+
+function signalAbortError(signal?: AbortSignal, phase = "handshake"): Error {
+  if (isDeadlineTimeoutSignal(signal)) {
+    return Object.assign(
+      new Error(`STREAM_TIMEOUT: Server deadline timed out during ${phase}`),
+      { name: "TimeoutError", statusCode: 504, code: "DEADLINE_TIMEOUT" },
+    );
+  }
+  return abortError();
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(abortError());
+    if (signal?.aborted) return reject(signalAbortError(signal, "retry backoff"));
     const onAbort = () => {
       clearTimeout(timer);
-      reject(abortError());
+      reject(signalAbortError(signal, "retry backoff"));
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);

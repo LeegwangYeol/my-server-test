@@ -162,6 +162,15 @@ export function isBlockedPrivateOrInternalHost(
       const lo = parseInt(mappedHex[2], 16);
       return isPrivateOrReservedIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff);
     }
+    // RFC 5214 ISATAP interface identifier (*:0:5efe:w.x.y.z or *:200:5efe:w.x.y.z)
+    const isatapHex = host.match(
+      /(?:::(?:0?200:)?|:(?:0+|0?200):)5efe:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
+    );
+    if (isatapHex) {
+      const hi = parseInt(isatapHex[1], 16);
+      const lo = parseInt(isatapHex[2], 16);
+      return isPrivateOrReservedIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff);
+    }
   }
 
   return false;
@@ -268,4 +277,41 @@ export function sliceWellFormedUtf16(raw: string, maxUnits: number): string {
     return sliced.slice(0, -1);
   }
   return sliced;
+}
+
+/**
+ * Scrubs upstream API keys, Bearer tokens, JWTs, Supabase service keys, Pushbullet tokens,
+ * and credentialed DSNs (HTTP/SMTP/Postgres/Redis) from diagnostic or log strings.
+ */
+export function redactSecrets(raw: unknown, maxChars = 300): string {
+  const str = toWellFormedUtf16(typeof raw === "string" ? raw : String(raw ?? ""));
+  const redacted = str
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]")
+    .replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
+    .replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+    .replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]")
+    .replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+    .replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+    .replace(
+      /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+      "[REDACTED]",
+    )
+    .replace(
+      /(\b(?:x-api-key|apikey|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
+      "$1[REDACTED]$2",
+    )
+    .replace(
+      /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ")
+    .trim();
+  return redacted.length > maxChars
+    ? `${sliceWellFormedUtf16(redacted, maxChars)}...`
+    : redacted;
 }

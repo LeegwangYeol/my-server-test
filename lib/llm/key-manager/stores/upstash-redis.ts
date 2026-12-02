@@ -346,6 +346,9 @@ export class UpstashRedisKeyStore implements IKeyStore {
     const hadPendingCanaryGrad =
       statusCode === 200 && this.pendingCanaryGraduations.get(keyId) === leaseToken;
     try {
+      const preReleaseState = (await this.memoryFallback.getAllStates()).find(
+        (s) => s.id === keyId
+      );
       if (wasFailOpenLease && statusCode === 200) {
         l1CanaryGraduatedOnRelease = await this.memoryFallback.acknowledgeHandshake(
           keyId,
@@ -361,6 +364,14 @@ export class UpstashRedisKeyStore implements IKeyStore {
         typeof cooldown === 'number' && Number.isFinite(cooldown) && cooldown >= 0
           ? Math.floor(cooldown)
           : 0;
+      const minConsecCount =
+        safeStatus === 429
+          ? Math.max(1, Math.floor((preReleaseState?.consecutive429s ?? 0) + 1))
+          : safeStatus >= 500 ||
+              safeStatus === 408 ||
+              (safeStatus === 0 && safeCooldown > 0)
+            ? Math.max(1, Math.floor((preReleaseState?.consecutiveFailures ?? 0) + 1))
+            : 0;
       await this.evalLua(
         RELEASE_KEY_LUA,
         [`openrouter:key:${keyId}`],
@@ -370,6 +381,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
           safeCooldown,
           sliceWellFormedUtf16(errMsg, 200),
           allowFailOpenGrad ? '1' : '0',
+          String(minConsecCount),
         ]
       );
       this.recordSuccess();
@@ -601,6 +613,18 @@ export class UpstashRedisKeyStore implements IKeyStore {
             warmupFields.push('canary_token', st.canaryToken);
           }
           pipeline.push(['HSET', `openrouter:key:${st.id}`, ...warmupFields]);
+        } else if (
+          st.status === 'ACTIVE' &&
+          ((st.consecutiveFailures || 0) > 0 || (st.consecutive429s || 0) > 0)
+        ) {
+          pipeline.push([
+            'HSET',
+            `openrouter:key:${st.id}`,
+            'consecutive_failures',
+            String(Math.max(0, Math.floor(st.consecutiveFailures || 0))),
+            'consecutive_429s',
+            String(Math.max(0, Math.floor(st.consecutive429s || 0))),
+          ]);
         }
       }
       for (const [keyId, entries] of activeLeases.entries()) {
@@ -979,6 +1003,21 @@ export class UpstashRedisKeyStore implements IKeyStore {
               String(minConsecCount),
             ]
           );
+        } else if (
+          st &&
+          st.status === 'ACTIVE' &&
+          ((st.consecutiveFailures || 0) > 0 || (st.consecutive429s || 0) > 0)
+        ) {
+          await this.execPipeline([
+            [
+              'HSET',
+              `openrouter:key:${cdKeyId}`,
+              'consecutive_failures',
+              String(Math.max(0, Math.floor(st.consecutiveFailures || 0))),
+              'consecutive_429s',
+              String(Math.max(0, Math.floor(st.consecutive429s || 0))),
+            ],
+          ]);
         }
         this.pendingCooldownReconciliations.delete(cdKeyId);
       }

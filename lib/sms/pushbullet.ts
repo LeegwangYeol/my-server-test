@@ -24,15 +24,60 @@ const DEFAULT_API_URL = "https://api.pushbullet.com";
 const DEFAULT_TIMEOUT_MS = 5000;
 const RETRYABLE_PUSHBULLET_STATUS = new Set([429, 502, 503, 504]);
 const MAX_PUSHBULLET_WAIT_MS = 2500;
+const MAX_PUSHBULLET_HEADER_COOLDOWN_MS = 3_600_000;
+const MAX_PUSHBULLET_JSON_BYTES = 256 * 1024;
+const IDEN_CACHE_TTL_MS = 10 * 60 * 1000;
+
+async function readBoundedPushbulletJson<T = unknown>(res: Response): Promise<T | undefined> {
+  if (!res.body) return undefined;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        text += decoder.decode();
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > MAX_PUSHBULLET_JSON_BYTES) {
+          await reader.cancel().catch(() => {});
+          return undefined;
+        }
+        text += decoder.decode(value, { stream: true });
+      }
+    }
+    return text ? (JSON.parse(text) as T) : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* noop */
+    }
+  }
+}
 
 function parsePushbulletRetryMs(headers: Headers): number | undefined {
+  const serverDate = headers.get("date")?.trim();
+  let skew = 0;
+  if (serverDate) {
+    const parsedServer = Date.parse(serverDate);
+    if (!Number.isNaN(parsedServer)) {
+      skew = parsedServer - Date.now();
+    }
+  }
   const retryAfter = headers.get("retry-after")?.trim();
   if (retryAfter) {
     if (/^(?:\d+(?:\.\d*)?|\.\d+)s?$/i.test(retryAfter)) {
       const sec = parseFloat(retryAfter);
       if (Number.isFinite(sec) && sec >= 0) {
         return Math.min(
-          3_600_000,
+          MAX_PUSHBULLET_HEADER_COOLDOWN_MS,
           Math.ceil(sec * 1000) + 100 + Math.floor(Math.random() * 250),
         );
       }
@@ -45,18 +90,10 @@ function parsePushbulletRetryMs(headers: Headers): number | undefined {
     ) {
       const parsedDate = Date.parse(retryAfter);
       if (!Number.isNaN(parsedDate)) {
-        const serverDate = headers.get("date")?.trim();
-        let skew = 0;
-        if (serverDate) {
-          const parsedServer = Date.parse(serverDate);
-          if (!Number.isNaN(parsedServer)) {
-            skew = parsedServer - Date.now();
-          }
-        }
         const diff = parsedDate - (Date.now() + skew);
         if (diff > 0) {
           return Math.min(
-            3_600_000,
+            MAX_PUSHBULLET_HEADER_COOLDOWN_MS,
             Math.ceil(diff) + 100 + Math.floor(Math.random() * 250),
           );
         }
@@ -65,11 +102,15 @@ function parsePushbulletRetryMs(headers: Headers): number | undefined {
   }
   const reset = headers.get("x-ratelimit-reset")?.trim();
   if (reset && /^\d+$/.test(reset)) {
-    const epochSec = parseInt(reset, 10);
-    if (Number.isFinite(epochSec) && epochSec > 1_000_000_000) {
-      const diff = epochSec * 1000 - Date.now();
+    const resetVal = Number(reset);
+    if (Number.isFinite(resetVal) && resetVal > 1_000_000_000) {
+      const targetMs = resetVal >= 10_000_000_000 ? resetVal : resetVal * 1000;
+      const diff = targetMs - (Date.now() + skew);
       if (diff > 0) {
-        return Math.ceil(diff) + 100 + Math.floor(Math.random() * 250);
+        return Math.min(
+          MAX_PUSHBULLET_HEADER_COOLDOWN_MS,
+          Math.ceil(diff) + 100 + Math.floor(Math.random() * 250),
+        );
       }
     }
   }
@@ -134,10 +175,18 @@ export function isPushbulletConfigured(): boolean {
   return Boolean(conf.token && (conf.iden || conf.nickname));
 }
 
-/** 별명 → iden 해석 결과 캐시 (환경/토큰/별명별 격리하여 교차 오염 및 메모리 누수 방지). */
+/** 별명 → iden 해석 결과 캐시 (환경/토큰/별명별 격리 + 10분 TTL로 교차 오염·스테일 기기·메모리 누수 방지). */
 const MAX_IDEN_CACHE_ENTRIES = 100;
-const idenCache = new Map<string, string>();
+const idenCache = new Map<string, { iden: string; expiresAt: number }>();
 const inflightIdenLookups = new Map<string, Promise<string>>();
+
+function buildIdenCacheKey(
+  base: string,
+  token: string,
+  conf: ReturnType<typeof getPushbulletConfig>,
+): string {
+  return `${conf.mode}:${token}:${conf.nickname?.toLowerCase() ?? ""}:${base}`;
+}
 
 /** 캐시 초기화 (테스트 또는 환경 변수 동적 전환 시 사용). */
 export function clearDeviceIdenCache(): void {
@@ -159,12 +208,15 @@ async function resolveDeviceIden(
   if (conf.iden) return conf.iden;
 
   // 캐시 키: mode + token + nickname + base 조합으로 환경 간 캐시 오염 방지
-  const cacheKey = `${conf.mode}:${token}:${conf.nickname?.toLowerCase() ?? ""}:${base}`;
+  const cacheKey = buildIdenCacheKey(base, token, conf);
   const cached = idenCache.get(cacheKey);
   if (cached) {
+    if (cached.expiresAt > Date.now()) {
+      idenCache.delete(cacheKey);
+      idenCache.set(cacheKey, cached);
+      return cached.iden;
+    }
     idenCache.delete(cacheKey);
-    idenCache.set(cacheKey, cached);
-    return cached;
   }
 
   if (!conf.nickname) {
@@ -209,7 +261,7 @@ async function resolveDeviceIden(
     }
 
     if (!res.ok) {
-      const errorData = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
+      const errorData = (await readBoundedPushbulletJson<{ error?: { message?: string } }>(res)) ?? {};
       const msg = errorData?.error?.message || `HTTP ${res.status}`;
       const httpErr: Error & { status?: number; retryAfterSeconds?: number } = new Error(
         `[${conf.mode}] Pushbullet 기기 목록 조회 실패 (${msg})`
@@ -222,9 +274,10 @@ async function resolveDeviceIden(
       throw httpErr;
     }
 
-    const data = (await res.json().catch(() => ({}))) as {
-      devices?: { iden?: string; nickname?: string; active?: boolean }[];
-    };
+    const data =
+      (await readBoundedPushbulletJson<{
+        devices?: { iden?: string; nickname?: string; active?: boolean }[];
+      }>(res)) ?? {};
     const match = (data.devices ?? []).find(
       (d) =>
         d.active &&
@@ -242,10 +295,19 @@ async function resolveDeviceIden(
       );
     }
     if (idenCache.size >= MAX_IDEN_CACHE_ENTRIES) {
-      const oldestKey = idenCache.keys().next().value;
-      if (oldestKey !== undefined) idenCache.delete(oldestKey);
+      const now = Date.now();
+      for (const [k, v] of idenCache.entries()) {
+        if (v.expiresAt <= now) idenCache.delete(k);
+      }
+      if (idenCache.size >= MAX_IDEN_CACHE_ENTRIES) {
+        const oldestKey = idenCache.keys().next().value;
+        if (oldestKey !== undefined) idenCache.delete(oldestKey);
+      }
     }
-    idenCache.set(cacheKey, match.iden);
+    idenCache.set(cacheKey, {
+      iden: match.iden,
+      expiresAt: Date.now() + IDEN_CACHE_TTL_MS,
+    });
     return match.iden;
   })().finally(() => {
     if (inflightIdenLookups.get(cacheKey) === lookupPromise) {
@@ -345,17 +407,15 @@ export async function sendViaPushbullet({
       maxRetries,
     );
 
-    let raw: unknown;
-    try {
-      raw = await res.json();
-    } catch {
-      /* non-JSON body — leave raw undefined */
-    }
+    const raw = await readBoundedPushbulletJson(res);
     const parsed = raw as { iden?: string; error?: { message?: string } } | undefined;
 
     let errorMessage: string | undefined;
     let retryAfterSeconds: number | undefined;
     if (!res.ok) {
+      if (!conf.iden && conf.nickname && (res.status === 400 || res.status === 404)) {
+        idenCache.delete(buildIdenCacheKey(base, conf.token, conf));
+      }
       if (parsed?.error?.message) {
         errorMessage = parsed.error.message;
       } else {
@@ -363,7 +423,9 @@ export async function sendViaPushbullet({
       }
       if (res.status === 429) {
         const retryMs = parsePushbulletRetryMs(res.headers);
-        retryAfterSeconds = retryMs ? Math.max(1, Math.ceil(retryMs / 1000)) : 5;
+        retryAfterSeconds = retryMs
+          ? Math.max(1, Math.min(3600, Math.ceil(retryMs / 1000)))
+          : 5;
       }
     }
 

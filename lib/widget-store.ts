@@ -13,6 +13,7 @@ import { supabaseUntyped } from "./supabase/client";
 import {
   isValidWidgetIconUrl,
   isValidWidgetBubbleSize,
+  redactSecrets,
   toWellFormedUtf16,
 } from "./url-guard";
 import { is429OrQuotaError } from "./queue/fallback-queue";
@@ -218,7 +219,10 @@ export async function getWidget(id: string): Promise<WidgetRow | null> {
             );
             continue;
           }
-          console.error("[widget-store] getWidget failed:", error.message);
+          console.error(
+            "[widget-store] getWidget failed:",
+            redactSecrets(error.message),
+          );
           if (cacheGeneration === startGen) {
             const stale = staleWidgetCache.get(trimmed);
             if (stale) return stale.row;
@@ -250,7 +254,10 @@ export async function getWidget(id: string): Promise<WidgetRow | null> {
           );
           continue;
         }
-        console.warn("[widget-store] getWidget skipped:", err?.message || err);
+        console.warn(
+          "[widget-store] getWidget skipped:",
+          redactSecrets(err?.message || err),
+        );
         if (cacheGeneration === startGen) {
           const stale = staleWidgetCache.get(trimmed);
           if (stale) return stale.row;
@@ -469,8 +476,11 @@ export async function upsertWidget(
           );
           continue;
         }
-        console.error("[widget-store] upsertWidget failed:", error.message);
-        return { row: null, error: error.message };
+        console.error(
+          "[widget-store] upsertWidget failed:",
+          redactSecrets(error.message),
+        );
+        return { row: null, error: redactSecrets(error.message) };
       }
       invalidateWidgetCache(id);
       return { row: normalizeRow(data) };
@@ -481,7 +491,7 @@ export async function upsertWidget(
         );
         continue;
       }
-      const msg = err?.message || String(err);
+      const msg = redactSecrets(err?.message || String(err));
       console.warn("[widget-store] upsertWidget skipped:", msg);
       return { row: null, error: msg };
     }

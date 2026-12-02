@@ -24,6 +24,7 @@ import {
 import {
   isValidWidgetBubbleSize,
   isValidWidgetIconUrl,
+  redactSecrets,
   sliceWellFormedUtf16,
   toWellFormedUtf16,
 } from "../../../lib/url-guard";
@@ -99,36 +100,7 @@ export function timingSafeMatch(a?: string, b?: string): boolean {
  * before surfacing diagnostics to clients or SSE streams.
  */
 export function redactUpstreamLlmError(raw: unknown, maxChars = 300): string {
-  const str = toWellFormedUtf16(typeof raw === "string" ? raw : String(raw ?? ""));
-  const redacted = str
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]")
-    .replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
-    .replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
-    .replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
-    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]")
-    .replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
-    .replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
-    .replace(
-      /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
-      "[REDACTED]",
-    )
-    .replace(
-      /(\b(?:x-api-key|apikey|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
-      "$1[REDACTED]",
-    )
-    .replace(
-      /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
-      "$1[REDACTED]$2",
-    )
-    .replace(
-      /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
-      "$1[REDACTED]",
-    )
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ")
-    .trim();
-  return redacted.length > maxChars
-    ? `${sliceWellFormedUtf16(redacted, maxChars)}...`
-    : redacted;
+  return redactSecrets(raw, maxChars);
 }
 
 /** Headers bag as Elysia hands it to a POST handler. */
@@ -1072,6 +1044,23 @@ export const v2WidgetEndpoints = async (app: any) => {
               };
             }
 
+            // 4b. Server Deadline / Upstream Handshake Timeout
+            if (
+              !request?.signal?.aborted &&
+              (err?.code === "DEADLINE_TIMEOUT" ||
+                err?.statusCode === 504 ||
+                err?.name === "TimeoutError")
+            ) {
+              set.status = 504;
+              return {
+                success: false,
+                error:
+                  redactUpstreamLlmError(err?.message) ||
+                  "Upstream AI connection timed out.",
+                code: "DEADLINE_TIMEOUT",
+              };
+            }
+
             // 5. Client Abort / Disconnect
             if (
               err?.name === "AbortError" ||
@@ -1459,7 +1448,10 @@ export const v2WidgetEndpoints = async (app: any) => {
         return {
           success: !!result.row,
           widget: result.row,
-          error: result.error,
+          error:
+            result.error !== undefined
+              ? redactUpstreamLlmError(result.error)
+              : undefined,
         };
       },
       {
@@ -1524,7 +1516,6 @@ export const v2WidgetEndpoints = async (app: any) => {
           }
           if (
             body.dryRun !== undefined &&
-            body.dryRun !== null &&
             typeof body.dryRun !== "boolean"
           ) {
             set.status = 400;

@@ -283,6 +283,14 @@ export class HealthAndCooldownEngine {
     };
 
     const now = nowMs;
+    const serverDateStr = getHeader('date');
+    let skew = 0;
+    if (serverDateStr) {
+      const parsedServerDate = Date.parse(serverDateStr);
+      if (!isNaN(parsedServerDate)) {
+        skew = parsedServerDate - now;
+      }
+    }
 
     // 1. Check standard 'retry-after' header (delta-seconds, fractional seconds, or RFC 9110 HTTP-Date)
     const retryAfter = getHeader('retry-after');
@@ -302,14 +310,6 @@ export class HealthAndCooldownEngine {
       if (this.isRfcOrIsoDateString(trimmed)) {
         const parsedDate = Date.parse(trimmed);
         if (!isNaN(parsedDate)) {
-          const serverDateStr = getHeader('date');
-          let skew = 0;
-          if (serverDateStr) {
-            const parsedServerDate = Date.parse(serverDateStr);
-            if (!isNaN(parsedServerDate)) {
-              skew = parsedServerDate - now;
-            }
-          }
           const diffMs = parsedDate - (now + skew);
           if (!isNaN(diffMs) && diffMs > 0) {
             return Math.min(
@@ -330,7 +330,7 @@ export class HealthAndCooldownEngine {
       if (this.isRfcOrIsoDateString(trimmed)) {
         const isoParsed = Date.parse(trimmed);
         if (!isNaN(isoParsed)) {
-          const diffMs = isoParsed - now;
+          const diffMs = isoParsed - (now + skew);
           return Math.min(
             this.MAX_HEADER_COOLDOWN_MS,
             Math.max(1000, (diffMs > 0 ? diffMs : 0) + this.getJitterMs(500, 1500))
@@ -348,10 +348,10 @@ export class HealthAndCooldownEngine {
             diffMs = resetVal * 1000;
           } else if (resetVal < 10_000_000_000) {
             // Unix epoch seconds
-            diffMs = resetVal * 1000 - now;
+            diffMs = resetVal * 1000 - (now + skew);
           } else {
             // Unix epoch milliseconds
-            diffMs = resetVal - now;
+            diffMs = resetVal - (now + skew);
           }
           if (!isNaN(diffMs) && diffMs > 0) {
             return Math.min(

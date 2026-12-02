@@ -123,9 +123,18 @@ export const v1AuthCreate = (app: any) => {
         }
 
         try {
-          const authState = JSON.parse(
-            Buffer.from(state, "base64").toString(),
-          );
+          let authState: any;
+          try {
+            authState = JSON.parse(
+              Buffer.from(state, "base64").toString("utf8"),
+            );
+          } catch {
+            set.status = 400;
+            return {
+              success: false,
+              message: "유효하지 않은 인증 상태(state) 정보입니다.",
+            };
+          }
           const cid =
             typeof authState?.clientId === "string"
               ? authState.clientId.trim()

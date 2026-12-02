@@ -228,8 +228,10 @@ function inspectRootJsonObject(
   structuralWsChars: number;
   messageRawChars: number;
   widgetIdRawChars: number;
+  threadIdRawChars: number;
   accessTokenRawChars: number;
   maxKnownAuxRawChars: number;
+  totalKnownAuxRawChars: number;
   unknownRawChars: number;
   duplicateValues: Map<string, unknown[]>;
   objectFieldSpans: Record<string, number>;
@@ -244,8 +246,10 @@ function inspectRootJsonObject(
   let structuralWsChars = 0;
   let messageRawChars = 0;
   let widgetIdRawChars = 0;
+  let threadIdRawChars = 0;
   let accessTokenRawChars = 0;
   let maxKnownAuxRawChars = 0;
+  let totalKnownAuxRawChars = 0;
   let unknownRawChars = 0;
   const len = text.length;
   let i = 0;
@@ -284,8 +288,10 @@ function inspectRootJsonObject(
       structuralWsChars,
       messageRawChars: 0,
       widgetIdRawChars: 0,
+      threadIdRawChars: 0,
       accessTokenRawChars: 0,
       maxKnownAuxRawChars: 0,
+      totalKnownAuxRawChars: 0,
       unknownRawChars: 0,
       duplicateValues,
       objectFieldSpans,
@@ -384,16 +390,19 @@ function inspectRootJsonObject(
       if (rawValSpan > accessTokenRawChars) {
         accessTokenRawChars = rawValSpan;
       }
+    } else if ((isView || isAsk) && keyName === "threadId") {
+      if (rawValSpan > threadIdRawChars) {
+        threadIdRawChars = rawValSpan;
+      }
+      totalKnownAuxRawChars += rawValSpan;
     } else if (
-      (isView && keyName === "threadId") ||
-      (isAsk &&
-        (keyName === "threadId" ||
-          keyName === "browserInfo" ||
-          keyName === "search"))
+      isAsk &&
+      (keyName === "browserInfo" || keyName === "search")
     ) {
       if (rawValSpan > maxKnownAuxRawChars) {
         maxKnownAuxRawChars = rawValSpan;
       }
+      totalKnownAuxRawChars += rawValSpan;
     } else {
       unknownRawChars += keyEnd - keyStart + valNonWsSpan;
     }
@@ -425,8 +434,10 @@ function inspectRootJsonObject(
     structuralWsChars,
     messageRawChars,
     widgetIdRawChars,
+    threadIdRawChars,
     accessTokenRawChars,
     maxKnownAuxRawChars,
+    totalKnownAuxRawChars,
     unknownRawChars,
     duplicateValues,
     objectFieldSpans,
@@ -887,8 +898,10 @@ export const createApp = async (serverless = false) => {
             structuralWsChars,
             messageRawChars,
             widgetIdRawChars,
+            threadIdRawChars,
             accessTokenRawChars,
             maxKnownAuxRawChars,
+            totalKnownAuxRawChars,
             unknownRawChars,
             duplicateValues,
             objectFieldSpans,
@@ -896,21 +909,46 @@ export const createApp = async (serverless = false) => {
           const maxRootProps = reqPath === "/v2/ask" ? 32 : 12;
           const messageRawLimit = reqPath === "/v2/widget/view" ? 2500 : 16_000;
           const widgetIdRawLimit = reqPath === "/v2/widget/view" ? 2500 : 4_200;
+          const threadIdRawLimit = 2_500;
           const accessTokenRawLimit = reqPath === "/v2/widget/view" ? 2500 : 8_000;
-          const auxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 6_000;
+          const auxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 3_000;
+          const totalAuxRawLimit = reqPath === "/v2/widget/view" ? 2500 : 6_500;
           const unknownRawLimit = 2_100;
+          const recObj = parsed as Record<string, unknown>;
           const askMsgHandlesLimit =
             reqPath === "/v2/ask" &&
-            typeof (parsed as Record<string, unknown>).message === "string" &&
-            ((parsed as Record<string, unknown>).message as string).length > 4000;
+            typeof recObj.message === "string" &&
+            (recObj.message as string).length > 4000;
+          const threadIdHandlesLimit =
+            recObj.threadId !== undefined &&
+            recObj.threadId !== null &&
+            (typeof recObj.threadId === "string"
+              ? recObj.threadId.length > 2000
+              : (objectFieldSpans.threadId ?? 0) > 2000);
+          const askAuxHandlesLimit =
+            reqPath === "/v2/ask" &&
+            ((typeof recObj.browserInfo === "string" &&
+              recObj.browserInfo.length > 2000) ||
+              (typeof recObj.browserInfo === "object" &&
+                recObj.browserInfo !== null &&
+                (objectFieldSpans.browserInfo ?? 0) > 2000) ||
+              (typeof recObj.search === "string" &&
+                recObj.search.length > 2000) ||
+              (typeof recObj.search === "object" &&
+                recObj.search !== null &&
+                (objectFieldSpans.search ?? 0) > 2000));
           if (
             rootPropCount > maxRootProps ||
             protoPayloadChars > protoLimit ||
             structuralWsChars > 2000 ||
             widgetIdRawChars > widgetIdRawLimit ||
+            (!threadIdHandlesLimit && threadIdRawChars > threadIdRawLimit) ||
             accessTokenRawChars > accessTokenRawLimit ||
             (!askMsgHandlesLimit && messageRawChars > messageRawLimit) ||
-            maxKnownAuxRawChars > auxRawLimit ||
+            (!askAuxHandlesLimit && maxKnownAuxRawChars > auxRawLimit) ||
+            (!threadIdHandlesLimit &&
+              !askAuxHandlesLimit &&
+              totalKnownAuxRawChars > totalAuxRawLimit) ||
             (reqPath !== "/v2/ask" && unknownRawChars > unknownRawLimit)
           ) {
             throw new Error("PAYLOAD_TOO_LARGE");
@@ -949,6 +987,24 @@ export const createApp = async (serverless = false) => {
               rec[dupKey] = vals;
             }
           }
+        } else if (reqPath === "/v2/admin/db/migrate") {
+          if (text.length > 4000) {
+            throw new Error("PAYLOAD_TOO_LARGE");
+          }
+          const { duplicateValues } = inspectRootJsonObject(text, reqPath);
+          if (duplicateValues.size > 0) {
+            const rec = parsed as Record<string, unknown>;
+            for (const [dupKey, vals] of duplicateValues.entries()) {
+              if (
+                dupKey === "__proto__" ||
+                dupKey === "constructor" ||
+                dupKey === "prototype"
+              ) {
+                continue;
+              }
+              rec[dupKey] = vals;
+            }
+          }
         }
         return parsed;
       }
@@ -977,7 +1033,6 @@ export const createApp = async (serverless = false) => {
           request,
           isPublicWidgetPlain ? 16_384 : MAX_REQUEST_BODY_SIZE,
         );
-        if (!text) return undefined;
         return text;
       }
 
@@ -1090,7 +1145,6 @@ export const createApp = async (serverless = false) => {
           request,
           isPublicWidgetOther ? 16_384 : MAX_REQUEST_BODY_SIZE,
         );
-        if (!text) return undefined;
         return text;
       }
     })

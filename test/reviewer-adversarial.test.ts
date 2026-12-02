@@ -7426,4 +7426,227 @@ describe("Adversarial Reviewer Verification Suite", () => {
       else process.env.LLM_PROVIDER = prevProvider;
     }
   });
+
+  it("VULN-95: YouTube auth/confirm hides malformed JSON state parser errors, /v2/admin/db/migrate blocks dryRun:null & duplicate-key DDL bypasses, /v2/admin/widgets/upsert redacts DB secrets, ISATAP/baseUrl guards hold, and Pushbullet/FallbackQueue cap epoch resets & evict stale idenCache", async () => {
+    const { isValidWidgetIconUrl } = await import("../lib/url-guard");
+    const { OpenAICompatibleProvider } = await import("../lib/llm/openai-compatible");
+    const { extractRetryAfterMs } = await import("../lib/queue/fallback-queue");
+    const { HealthAndCooldownEngine } = await import("../lib/llm/key-manager/engine");
+    const { sendViaPushbullet, clearDeviceIdenCache } = await import(
+      "../lib/sms/pushbullet"
+    );
+
+    // 1. ISATAP private-IPv4 tunnel SSRF & OpenAICompatibleProvider baseUrl hygiene
+    expect(isValidWidgetIconUrl("https://[2606:4700::5efe:127.0.0.1]/icon.png")).toBe(
+      false,
+    );
+    expect(
+      isValidWidgetIconUrl("https://[2606:4700::200:5efe:169.254.169.254]/icon.png"),
+    ).toBe(false);
+    expect(
+      () =>
+        new OpenAICompatibleProvider({
+          name: "bad-cred-url",
+          baseUrl: "https://user:pass@api.example.com/v1",
+          apiKey: "sk-ok",
+          defaultModel: "gpt-4o-mini",
+        }),
+    ).toThrow(/baseUrl/);
+    expect(
+      () =>
+        new OpenAICompatibleProvider({
+          name: "bad-query-url",
+          baseUrl: "https://api.example.com/v1?foo=bar",
+          apiKey: "sk-ok",
+          defaultModel: "gpt-4o-mini",
+        }),
+    ).toThrow(/baseUrl/);
+
+    // 2. extractRetryAfterMs & HealthAndCooldownEngine cap astronomical epochs (<= 1h) & honor Date skew on x-ratelimit-reset
+    expect(extractRetryAfterMs({ retry_after: 99_999_999_999_999 })).toBeLessThanOrEqual(
+      3_600_000,
+    );
+    expect(
+      extractRetryAfterMs({ headers: { "retry-after": "99999999999" } }),
+    ).toBeLessThanOrEqual(3_600_000);
+    const baseNow = 1_700_000_000_000;
+    const skewedServerDate = new Date(baseNow + 60_000).toUTCString(); // server clock +60s ahead
+    const resetTargetIso = new Date(baseNow + 65_000).toISOString(); // 5s after server Date
+    const cdSkewed = HealthAndCooldownEngine.calculate429Cooldown(
+      { date: skewedServerDate, "x-ratelimit-reset": resetTargetIso },
+      1,
+      baseNow,
+    );
+    expect(cdSkewed).toBeGreaterThanOrEqual(5_000);
+    expect(cdSkewed).toBeLessThanOrEqual(7_000);
+
+    const origFetch = globalThis.fetch;
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    const prevSupaUrl = process.env.SUPABASE_URL;
+    const prevSupaKey = process.env.SUPABASE_SERVICE_KEY;
+    const prevPbUrl = process.env.PUSHBULLET_API_URL;
+    const prevPbTok = process.env.PUSHBULLET_ACCESS_TOKEN;
+    const prevPbIden = process.env.PUSHBULLET_DEVICE_IDEN;
+    const prevPbNick = process.env.PUSHBULLET_DEVICE_NICKNAME;
+
+    try {
+      process.env.ADMIN_TOKEN = "v95-admin-secret";
+      process.env.SUPABASE_URL = "https://mock-supa-v95.supabase.co";
+      process.env.SUPABASE_SERVICE_KEY = "sb_secret_v95TopSecretServiceKey123456";
+      process.env.PUSHBULLET_API_URL = "https://mock-pb-v95.local";
+      process.env.PUSHBULLET_ACCESS_TOKEN = "o.v95PushbulletSecretToken1234";
+      delete process.env.PUSHBULLET_DEVICE_IDEN;
+      process.env.PUSHBULLET_DEVICE_NICKNAME = "MyPhone";
+      clearDeviceIdenCache();
+
+      let rpcCalled = 0;
+      let pbDevicesCalls = 0;
+      let pbCurrentIden = "iden-old-phone";
+      let pbTextsMode: "429-huge" | "404-stale" | "200-ok" = "429-huge";
+
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(String(input), init);
+        const url = new URL(req.url);
+        if (url.hostname === "mock-supa-v95.supabase.co") {
+          if (url.pathname.includes("/rpc/admin_exec_sql")) {
+            rpcCalled++;
+            return Response.json({});
+          }
+          if (url.pathname.endsWith("/_migration_history")) {
+            return Response.json([]);
+          }
+          if (url.pathname.endsWith("/widget")) {
+            return new Response(
+              JSON.stringify({
+                message:
+                  "PostgREST upstream failed: postgres://postgres:superDbPass99@db.internal:5432/postgres token=sb_secret_v95TopSecretServiceKey123456",
+              }),
+              { status: 500, headers: { "content-type": "application/json" } },
+            );
+          }
+        }
+        if (url.hostname === "mock-pb-v95.local") {
+          if (url.pathname === "/v2/devices") {
+            pbDevicesCalls++;
+            return Response.json({
+              devices: [{ iden: pbCurrentIden, nickname: "MyPhone", active: true }],
+            });
+          }
+          if (url.pathname === "/v2/texts") {
+            if (pbTextsMode === "429-huge") {
+              return new Response(JSON.stringify({ error: { message: "Rate limited" } }), {
+                status: 429,
+                headers: {
+                  "content-type": "application/json",
+                  "x-ratelimit-reset": "99999999999999",
+                },
+              });
+            }
+            const sentBody = JSON.parse(await req.text());
+            if (sentBody?.data?.target_device_iden === "iden-old-phone" && pbTextsMode === "404-stale") {
+              return new Response(JSON.stringify({ error: { message: "Device not found" } }), {
+                status: 404,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return Response.json({ iden: "txt-ok-95" });
+          }
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      const app = await createApp(true);
+
+      // 3. YouTube /auth/confirm hides raw SyntaxError on malformed non-JSON base64 state
+      const badStateRes = await app.handle(
+        new Request("http://localhost/v1/youtube/auth/confirm?code=abc&state=%%%not-json%%%"),
+      );
+      expect(badStateRes.status).toBe(400);
+      const badStateBody = (await badStateRes.json()) as any;
+      expect(badStateBody.success).toBe(false);
+      expect(badStateBody.message).toBe("유효하지 않은 인증 상태(state) 정보입니다.");
+
+      // 4. /v2/admin/db/migrate blocks {"dryRun": null} and duplicate-key {"dryRun": true, "dryRun": false}
+      for (const rawMigrateBody of [
+        '{"dryRun":null}',
+        '{"dryRun":true,"dryRun":false}',
+      ]) {
+        const migRes = await app.handle(
+          new Request("http://localhost/v2/admin/db/migrate", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-admin-token": "v95-admin-secret",
+            },
+            body: rawMigrateBody,
+          }),
+        );
+        expect(migRes.status).toBe(400);
+      }
+      expect(rpcCalled).toBe(0);
+
+      // 5. /v2/admin/widgets/upsert scrubs DB secrets from error payload (when using real widget-store)
+      const upsertErrRes = await app.handle(
+        new Request("http://localhost/v2/admin/widgets/upsert", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "v95-admin-secret",
+          },
+          body: JSON.stringify({ id: "wid-v95-redact", name: "Test" }),
+        }),
+      );
+      const upsertErrJson = (await upsertErrRes.json()) as any;
+      if (typeof upsertErrJson?.error === "string") {
+        expect(upsertErrJson.error).not.toContain("superDbPass99");
+        expect(upsertErrJson.error).not.toContain("sb_secret_v95TopSecretServiceKey123456");
+      }
+
+      // 6. Pushbullet caps astronomical x-ratelimit-reset <= 3600s and evicts stale nickname idenCache on 404
+      const pb429 = await sendViaPushbullet({
+        phoneNumber: "01012345678",
+        text: "test",
+        maxRetries: 0,
+      });
+      expect(pb429.status).toBe(429);
+      expect(pb429.retryAfterSeconds).toBeLessThanOrEqual(3600);
+      expect(pbDevicesCalls).toBe(1);
+
+      pbTextsMode = "404-stale";
+      pbCurrentIden = "iden-new-phone";
+      const pb404 = await sendViaPushbullet({
+        phoneNumber: "01012345678",
+        text: "test",
+        maxRetries: 0,
+      });
+      expect(pb404.status).toBe(404);
+      expect(pbDevicesCalls).toBe(1); // used cached old iden, then evicted it on 404
+
+      pbTextsMode = "200-ok";
+      const pbRecovered = await sendViaPushbullet({
+        phoneNumber: "01012345678",
+        text: "test",
+        maxRetries: 0,
+      });
+      expect(pbRecovered.ok).toBe(true);
+      expect(pbDevicesCalls).toBe(2); // re-resolved new iden automatically
+    } finally {
+      globalThis.fetch = origFetch;
+      clearDeviceIdenCache();
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+      if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSupaUrl;
+      if (prevSupaKey === undefined) delete process.env.SUPABASE_SERVICE_KEY;
+      else process.env.SUPABASE_SERVICE_KEY = prevSupaKey;
+      if (prevPbUrl === undefined) delete process.env.PUSHBULLET_API_URL;
+      else process.env.PUSHBULLET_API_URL = prevPbUrl;
+      if (prevPbTok === undefined) delete process.env.PUSHBULLET_ACCESS_TOKEN;
+      else process.env.PUSHBULLET_ACCESS_TOKEN = prevPbTok;
+      if (prevPbIden === undefined) delete process.env.PUSHBULLET_DEVICE_IDEN;
+      else process.env.PUSHBULLET_DEVICE_IDEN = prevPbIden;
+      if (prevPbNick === undefined) delete process.env.PUSHBULLET_DEVICE_NICKNAME;
+      else process.env.PUSHBULLET_DEVICE_NICKNAME = prevPbNick;
+    }
+  });
 });

@@ -2147,6 +2147,165 @@ describe("Adversarial Security Test Suite (Requirement R2)", () => {
         expect(isBlockedRemoteImageHost("vm.internal.cloudapp.net")).toBe(true);
         expect(isBlockedRemoteImageHost("nip.io")).toBe(true);
       });
+
+      test("2026-12-03 Hardening: syncs sub-threshold fail-open consecutiveFailures via ARGV[6], classifies single-key OpenAICompatibleProvider deadline timeouts as 504, guards 0-byte chunked non-JSON streams with 403, and blocks multi-field \\uXXXX aux amplification with 413", async () => {
+        const { OpenAICompatibleProvider } = await import("../lib/llm/openai-compatible");
+        const { MemoryKeyStore } = await import("../lib/llm/key-manager/stores/memory");
+        const { UpstashRedisKeyStore } = await import("../lib/llm/key-manager/stores/upstash-redis");
+
+        // 1. Upstash partial fail-open (2 x 503 while Redis down -> 3rd 503 on live Redis) passes ARGV[6]="3" & syncs ACTIVE consecutive_failures
+        const origFetch = globalThis.fetch;
+        try {
+          let redisDown = false;
+          const evalCalls: any[][] = [];
+          const pipelineCmds: any[][][] = [];
+          globalThis.fetch = (async (input: any, init?: RequestInit) => {
+            const req = input instanceof Request ? input : new Request(String(input), init);
+            const url = new URL(req.url);
+            if (url.origin === "https://mock-upstash-20261203.local") {
+              if (redisDown) throw new Error("Upstash unreachable");
+              if (url.pathname === "/pipeline") {
+                const cmds = (await req.json()) as any[][];
+                pipelineCmds.push(cmds);
+                return Response.json(cmds.map(() => ({ result: "OK" })));
+              }
+              if (url.pathname === "/eval") {
+                const body = (await req.json()) as any[];
+                evalCalls.push(body);
+                const script = String(body[0] ?? "");
+                if (script.includes("ZREMRANGEBYSCORE")) {
+                  return Response.json({ result: ["k-sub", `k-sub:${Date.now()}:n`] });
+                }
+                return Response.json({ result: "OK" });
+              }
+            }
+            return origFetch(input, init);
+          }) as any;
+
+          const mem = new MemoryKeyStore();
+          const upstash = new UpstashRedisKeyStore(
+            "https://mock-upstash-20261203.local",
+            "tok",
+            { timeoutMs: 50, breakerDurationMs: 40, memoryFallback: mem },
+          );
+          await upstash.syncKeys([
+            { id: "k-sub", apiKey: "sk-sub", tier: 0, weight: 10, maxConcurrency: 5 },
+          ]);
+
+          redisDown = true;
+          const r1 = await upstash.reserveKey();
+          await upstash.releaseKey("k-sub", r1!.leaseToken, 503, 2500, "503 #1");
+          const r2 = await upstash.reserveKey();
+          await upstash.releaseKey("k-sub", r2!.leaseToken, 503, 2500, "503 #2");
+
+          await new Promise((r) => setTimeout(r, 55));
+          redisDown = false;
+          const r3 = await upstash.reserveKey();
+          await upstash.releaseKey("k-sub", r3!.leaseToken, 503, 2500, "503 #3");
+
+          const states = await upstash.getAllStates();
+          expect(states[0]?.status).toBe("TRANSIENT_BACKOFF");
+          const lastEval = evalCalls[evalCalls.length - 1];
+          expect(lastEval?.[8]).toBe("3");
+          expect(
+            pipelineCmds
+              .flat()
+              .some((c) => c[0] === "HSET" && c.includes("consecutive_failures") && c.includes("2")),
+          ).toBe(true);
+        } finally {
+          globalThis.fetch = origFetch;
+        }
+
+        // 2. Single-key OpenAICompatibleProvider throws TimeoutError (504 DEADLINE_TIMEOUT) instead of AbortError / silent truncation
+        const origFetch2 = globalThis.fetch;
+        try {
+          globalThis.fetch = (async (_input: any, init?: RequestInit) => {
+            await new Promise<void>((_, reject) => {
+              init?.signal?.addEventListener(
+                "abort",
+                () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+                { once: true },
+              );
+            });
+            return new Response("OK");
+          }) as any;
+
+          const singleProvider = new OpenAICompatibleProvider({
+            name: "single-timeout-test",
+            baseUrl: "https://mock-single-20261203.local",
+            apiKey: "sk-test-single-123456",
+            defaultModel: "gpt-4o-mini",
+          });
+
+          const deadlineCtrl = new AbortController();
+          setTimeout(() => {
+            deadlineCtrl.abort(
+              Object.assign(new Error("Operation timed out after 30ms"), { name: "TimeoutError" }),
+            );
+          }, 30);
+
+          let caught: any = null;
+          try {
+            for await (const _tk of singleProvider.stream(
+              { messages: [{ role: "user", content: "hi" }] },
+              deadlineCtrl.signal,
+            )) {
+              /* unreachable */
+            }
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeTruthy();
+          expect(caught.name).toBe("TimeoutError");
+          expect(caught.statusCode).toBe(504);
+          expect(caught.code).toBe("DEADLINE_TIMEOUT");
+        } finally {
+          globalThis.fetch = origFetch2;
+        }
+
+        // 3. 0-byte chunked text/plain & octet-stream requests return clean HTTP 403 without Body-already-used crash
+        const makeZeroByteStream = () =>
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.close();
+            },
+          });
+
+        const zeroPlainAsk = await app.handle(
+          new Request("http://localhost/v2/ask", {
+            method: "POST",
+            headers: { "content-type": "text/plain" },
+            body: makeZeroByteStream(),
+            duplex: "half",
+          } as any),
+        );
+        expect(zeroPlainAsk.status).toBe(403);
+
+        const zeroOctetThread = await app.handle(
+          new Request("http://localhost/v2/widget/create-thread", {
+            method: "POST",
+            headers: { "content-type": "application/octet-stream" },
+            body: makeZeroByteStream(),
+            duplex: "half",
+          } as any),
+        );
+        expect(zeroOctetThread.status).toBe(403);
+
+        // 4. \uXXXX escape-amplified threadId & combined aux fields on /v2/ask return HTTP 413
+        const resThreadEscapeBomb = await postJson(
+          app,
+          "/v2/ask",
+          `{"widgetId":"${VALID_WIDGET_ID}","message":"hi","threadId":"${"\\u0041".repeat(800)}"}`,
+        );
+        expect(resThreadEscapeBomb.status).toBe(413);
+
+        const resMultiAuxEscapeBomb = await postJson(
+          app,
+          "/v2/ask",
+          `{"widgetId":"${VALID_WIDGET_ID}","message":"hi","threadId":"${"\\u0041".repeat(380)}","browserInfo":"${"\\u0042".repeat(450)}","search":"${"\\u0043".repeat(450)}"}`,
+        );
+        expect(resMultiAuxEscapeBomb.status).toBe(413);
+      });
     });
   });
 });
