@@ -291,8 +291,12 @@ export function redactSecrets(raw: unknown, maxChars = 300): string {
     .replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
     .replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]")
+    .replace(/\bya29\.[A-Za-z0-9._-]{10,}/g, "[REDACTED]")
+    .replace(/\bGOCSPX-[A-Za-z0-9_-]{8,}/g, "[REDACTED]")
+    .replace(/\b1\/\/[A-Za-z0-9._-]{10,}/g, "[REDACTED]")
     .replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
     .replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+    .replace(/\bsbp_[A-Za-z0-9]{20,}\b/g, "[REDACTED]")
     .replace(
       /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
       "[REDACTED]",
@@ -306,7 +310,7 @@ export function redactSecrets(raw: unknown, maxChars = 300): string {
       "$1[REDACTED]$2",
     )
     .replace(
-      /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
+      /([?&](?:key|api_key|apikey|access_token|refresh_token|client_secret|token|secret|password)=)[^&\s"']+/gi,
       "$1[REDACTED]",
     )
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ")

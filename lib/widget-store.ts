@@ -295,7 +295,7 @@ export async function listWidgetsRegistered(): Promise<WidgetRow[]> {
         }
         console.error(
           "[widget-store] listWidgetsRegistered failed:",
-          error.message,
+          redactSecrets(error.message),
         );
         return [];
       }
@@ -309,7 +309,7 @@ export async function listWidgetsRegistered(): Promise<WidgetRow[]> {
       }
       console.warn(
         "[widget-store] listWidgetsRegistered skipped:",
-        err?.message || err,
+        redactSecrets(err?.message || err),
       );
       return [];
     }
@@ -522,7 +522,10 @@ export async function deleteWidget(id: string): Promise<boolean> {
           );
           continue;
         }
-        console.error("[widget-store] deleteWidget failed:", error.message);
+        console.error(
+          "[widget-store] deleteWidget failed:",
+          redactSecrets(error.message),
+        );
         return false;
       }
       invalidateWidgetCache(trimmed);
@@ -534,7 +537,10 @@ export async function deleteWidget(id: string): Promise<boolean> {
         );
         continue;
       }
-      console.warn("[widget-store] deleteWidget skipped:", err?.message || err);
+      console.warn(
+        "[widget-store] deleteWidget skipped:",
+        redactSecrets(err?.message || err),
+      );
       return false;
     }
   }

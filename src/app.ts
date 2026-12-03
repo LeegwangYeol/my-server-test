@@ -804,6 +804,9 @@ export const createApp = async (serverless = false) => {
           request,
           isPublicWidgetMp ? 16_384 : MAX_REQUEST_BODY_SIZE,
         );
+        if (normMpPath === "/v2/admin/db/migrate") {
+          return mpText || "multipart/form-data";
+        }
         if (mpText.length > 0) {
           return mpText;
         }
@@ -991,7 +994,13 @@ export const createApp = async (serverless = false) => {
           if (text.length > 4000) {
             throw new Error("PAYLOAD_TOO_LARGE");
           }
-          const { duplicateValues } = inspectRootJsonObject(text, reqPath);
+          const { protoPayloadChars, duplicateValues } = inspectRootJsonObject(
+            text,
+            reqPath,
+          );
+          if (protoPayloadChars > 0) {
+            return "__proto__";
+          }
           if (duplicateValues.size > 0) {
             const rec = parsed as Record<string, unknown>;
             for (const [dupKey, vals] of duplicateValues.entries()) {
@@ -1053,6 +1062,12 @@ export const createApp = async (serverless = false) => {
           return {};
         }
         const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
+        if (reqFormPath === "/v2/admin/db/migrate") {
+          if (text.length > 4000) {
+            throw new Error("PAYLOAD_TOO_LARGE");
+          }
+          return "application/x-www-form-urlencoded";
+        }
         const isPublicWidgetForm =
           reqFormPath === "/v2/ask" ||
           reqFormPath === "/v2/widget/create-thread" ||

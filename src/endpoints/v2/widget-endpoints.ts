@@ -1097,6 +1097,15 @@ export const v2WidgetEndpoints = async (app: any) => {
         }
 
         // ── COMMIT HTTP 200 SSE STREAM ──────────────────────────────────
+        if (abortController.signal.aborted) {
+          detachRequestAbort();
+          if (handshakeResult) {
+            handshakeResult.cleanupAttempt?.();
+            void handshakeResult.response?.body?.cancel?.().catch(() => {});
+          }
+          set.status = 499;
+          return { success: false, error: "Client aborted request." };
+        }
         let streamEntered = false;
         try {
           set.headers = set.headers || {};

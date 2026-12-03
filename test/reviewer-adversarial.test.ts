@@ -7649,4 +7649,105 @@ describe("Adversarial Reviewer Verification Suite", () => {
       else process.env.PUSHBULLET_DEVICE_NICKNAME = prevPbNick;
     }
   });
+
+  it("VULN-96: /v2/admin/db/migrate blocks __proto__/form-urlencoded/empty-multipart live-DDL bypasses, /v2/admin/mail/send rejects lone UTF-16 surrogates in recipient addresses, and redactSecrets scrubs Google OAuth & Supabase PAT tokens", async () => {
+    const { redactSecrets } = await import("../lib/url-guard");
+
+    // 1. redactSecrets scrubs Google OAuth access/refresh/client_secret & Supabase PAT tokens
+    const rawDiag =
+      "OAuth failed: token=ya29.a0AfH6SMBxSecretToken999 secret=GOCSPX-MyClientSecret999 refresh=1//0gRefreshSecretToken9999 pat=sbp_0123456789abcdefghijkl url=https://api.example.com/cb?client_secret=GOCSPX-QuerySec&password=MyUrlPassword99";
+    const scrubbed = redactSecrets(rawDiag, 500);
+    expect(scrubbed).not.toContain("ya29.a0AfH6SMBxSecretToken999");
+    expect(scrubbed).not.toContain("GOCSPX-MyClientSecret999");
+    expect(scrubbed).not.toContain("1//0gRefreshSecretToken9999");
+    expect(scrubbed).not.toContain("sbp_0123456789abcdefghijkl");
+    expect(scrubbed).not.toContain("GOCSPX-QuerySec");
+    expect(scrubbed).not.toContain("MyUrlPassword99");
+
+    const origFetch = globalThis.fetch;
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    const prevMailTok = process.env.MAIL_SEND_TOKEN;
+    const prevSupaUrl = process.env.SUPABASE_URL;
+    const prevSupaKey = process.env.SUPABASE_SERVICE_KEY;
+
+    try {
+      process.env.ADMIN_TOKEN = "v96-admin-secret";
+      process.env.MAIL_SEND_TOKEN = "v96-mail-secret";
+      process.env.SUPABASE_URL = "https://mock-supa-v96.supabase.co";
+      process.env.SUPABASE_SERVICE_KEY = "sb_secret_v96TopSecretServiceKey123456";
+
+      let rpcExecCalls = 0;
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(String(input), init);
+        const url = new URL(req.url);
+        if (url.hostname === "mock-supa-v96.supabase.co") {
+          if (url.pathname.includes("/rpc/admin_exec_sql")) {
+            rpcExecCalls++;
+            return Response.json({});
+          }
+          if (url.pathname.endsWith("/_migration_history")) {
+            return Response.json([]);
+          }
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      const app = await createApp(true);
+
+      // 2. /v2/admin/db/migrate blocks {"__proto__":{"dryRun":true}}, form-urlencoded, and empty multipart from silently executing live SQL DDL
+      const migrateBypassCases: Array<[string, string]> = [
+        ["application/json", '{"__proto__":{"dryRun":true}}'],
+        ["application/x-www-form-urlencoded", "__proto__=true"],
+        ["application/x-www-form-urlencoded", "constructor=true"],
+        ["application/x-www-form-urlencoded", ""],
+        ["multipart/form-data; boundary=---v96bound", ""],
+      ];
+
+      for (const [ct, rawBody] of migrateBypassCases) {
+        const res = await app.handle(
+          new Request("http://localhost/v2/admin/db/migrate", {
+            method: "POST",
+            headers: {
+              "content-type": ct,
+              "x-admin-token": "v96-admin-secret",
+            },
+            body: rawBody,
+          }),
+        );
+        expect(res.status).toBe(400);
+      }
+      expect(rpcExecCalls).toBe(0);
+
+      // 3. /v2/admin/mail/send rejects lone UTF-16 surrogates / U+FFFD in `to` recipient address with HTTP 400
+      for (const badRecipient of ["\uD800user@example.com", "user\uFFFD@example.com"]) {
+        const mailRes = await app.handle(
+          new Request("http://localhost/v2/admin/mail/send", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-admin-token": "v96-mail-secret",
+            },
+            body: JSON.stringify({
+              to: badRecipient,
+              subject: "Diagnostic check",
+              text: "Hello",
+            }),
+          }),
+        );
+        expect(mailRes.status).toBe(400);
+        const mailJson = (await mailRes.json()) as any;
+        expect(mailJson.error).toBe("invalid email format");
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+      if (prevMailTok === undefined) delete process.env.MAIL_SEND_TOKEN;
+      else process.env.MAIL_SEND_TOKEN = prevMailTok;
+      if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSupaUrl;
+      if (prevSupaKey === undefined) delete process.env.SUPABASE_SERVICE_KEY;
+      else process.env.SUPABASE_SERVICE_KEY = prevSupaKey;
+    }
+  });
 });

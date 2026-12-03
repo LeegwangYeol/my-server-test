@@ -21,6 +21,7 @@
  * never throws — the widget app must still boot when mail isn't configured.
  */
 import nodemailer, { type Transporter } from "nodemailer";
+import { redactSecrets } from "../url-guard";
 
 const SMTP_HOST = "smtp.naver.com";
 const SMTP_PORT = 465; // implicit TLS
@@ -82,7 +83,10 @@ export function getTransporter(): Transporter {
   // Attach error handler to prevent unhandled 'error' events on the EventEmitter
   // if the SMTP connection drops, resets, or emits an async error.
   transport.on("error", (err) => {
-    console.error("[lib/mail/naver] Transporter background error:", err?.message || err);
+    console.error(
+      "[lib/mail/naver] Transporter background error:",
+      redactSecrets(err?.message || err),
+    );
     if (cached === transport) {
       cached = null;
       cachedSig = null;
@@ -266,14 +270,7 @@ export async function sendNaverMail(
   } catch (err: unknown) {
     resetTransporterCache();
     const rawMsg = err instanceof Error ? err.message : String(err);
-    const safeLogMsg = rawMsg
-      .replace(
-        /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
-        "$1[REDACTED]$2",
-      )
-      .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]")
-      .slice(0, 300);
-    console.error("[lib/mail/naver] sendNaverMail error:", safeLogMsg);
+    console.error("[lib/mail/naver] sendNaverMail error:", redactSecrets(rawMsg));
     throw explainSmtpError(err);
   }
 }

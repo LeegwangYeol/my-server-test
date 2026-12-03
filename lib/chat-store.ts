@@ -79,7 +79,10 @@ export async function createThread(widgetId: string): Promise<string | null> {
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] createThread failed:", error.message);
+        console.error(
+          "[chat-store] createThread failed:",
+          redactSecrets(error.message),
+        );
         return null;
       }
       return (data as { id: string } | null)?.id ?? null;
@@ -90,7 +93,7 @@ export async function createThread(widgetId: string): Promise<string | null> {
       }
       console.warn(
         "[chat-store] createThread database query failed or skipped:",
-        err?.message || err,
+        redactSecrets(err?.message || err),
       );
       return null;
     }
@@ -128,7 +131,10 @@ export async function getThread(
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] getThread failed:", error.message);
+        console.error(
+          "[chat-store] getThread failed:",
+          redactSecrets(error.message),
+        );
         return null;
       }
       return (data as ChatThreadRow | null) ?? null;
@@ -139,7 +145,7 @@ export async function getThread(
       }
       console.warn(
         "[chat-store] getThread database query skipped:",
-        err?.message || err,
+        redactSecrets(err?.message || err),
       );
       return null;
     }
@@ -175,7 +181,10 @@ export async function deleteThread(
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] deleteThread failed:", error.message);
+        console.error(
+          "[chat-store] deleteThread failed:",
+          redactSecrets(error.message),
+        );
         return false;
       }
       return true;
@@ -184,7 +193,10 @@ export async function deleteThread(
         await jitterSleep429();
         continue;
       }
-      console.warn("[chat-store] deleteThread skipped:", err?.message || err);
+      console.warn(
+        "[chat-store] deleteThread skipped:",
+        redactSecrets(err?.message || err),
+      );
       return false;
     }
   }
@@ -209,7 +221,10 @@ export async function rollbackThread(threadId: string): Promise<boolean> {
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] rollbackThread failed:", error.message);
+        console.error(
+          "[chat-store] rollbackThread failed:",
+          redactSecrets(error.message),
+        );
         return false;
       }
       return true;
@@ -218,7 +233,10 @@ export async function rollbackThread(threadId: string): Promise<boolean> {
         await jitterSleep429();
         continue;
       }
-      console.warn("[chat-store] rollbackThread skipped:", err?.message || err);
+      console.warn(
+        "[chat-store] rollbackThread skipped:",
+        redactSecrets(err?.message || err),
+      );
       return false;
     }
   }
@@ -265,7 +283,10 @@ export async function listMessages(
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] listMessages failed:", error.message);
+        console.error(
+          "[chat-store] listMessages failed:",
+          redactSecrets(error.message),
+        );
       } else if (data) {
         rows = (data as ChatMessageRow[]).slice().reverse();
       }
@@ -277,7 +298,7 @@ export async function listMessages(
       }
       console.warn(
         "[chat-store] listMessages database query failed or skipped:",
-        err?.message || err,
+        redactSecrets(err?.message || err),
       );
       break;
     }
@@ -461,7 +482,7 @@ const defaultDbInsert = async (payload: {
       }
       console.error(
         "[chat-store] processDbQueue permanent non-retriable error:",
-        error.message,
+        redactSecrets(error.message),
       );
       return true; // discard permanent 4xx/FK schema error to prevent queue clog
     }
@@ -472,7 +493,7 @@ const defaultDbInsert = async (payload: {
     }
     console.error(
       "[chat-store] processDbQueue permanent error:",
-      err?.message || err,
+      redactSecrets(err?.message || err),
     );
     return true;
   }
@@ -544,7 +565,10 @@ export async function listWidgets(limit = 1000): Promise<WidgetSummary[]> {
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] listWidgets failed:", error.message);
+        console.error(
+          "[chat-store] listWidgets failed:",
+          redactSecrets(error.message),
+        );
         return [];
       }
       const rows = (data as { widget_id: string; updated_at: string }[]) ?? [];
@@ -574,7 +598,10 @@ export async function listWidgets(limit = 1000): Promise<WidgetSummary[]> {
         await jitterSleep429();
         continue;
       }
-      console.warn("[chat-store] listWidgets skipped:", err?.message || err);
+      console.warn(
+        "[chat-store] listWidgets skipped:",
+        redactSecrets(err?.message || err),
+      );
       return [];
     }
   }
@@ -631,7 +658,10 @@ export async function listThreads(
       await jitterSleep429();
     }
     if (error) {
-      console.error("[chat-store] listThreads failed:", error.message);
+      console.error(
+        "[chat-store] listThreads failed:",
+        redactSecrets(error.message),
+      );
       return [];
     }
     const rows = (threads as ChatThreadRow[]) ?? [];
@@ -656,7 +686,7 @@ export async function listThreads(
     if (msgErr) {
       console.error(
         "[chat-store] listThreads messages query failed:",
-        msgErr.message,
+        redactSecrets(msgErr.message),
       );
     }
 
@@ -707,7 +737,10 @@ export async function listThreads(
       };
     });
   } catch (err: any) {
-    console.warn("[chat-store] listThreads skipped:", err?.message || err);
+    console.warn(
+      "[chat-store] listThreads skipped:",
+      redactSecrets(err?.message || err),
+    );
     return [];
   }
 }
@@ -746,7 +779,10 @@ export async function renameThread(
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] renameThread failed:", error.message);
+        console.error(
+          "[chat-store] renameThread failed:",
+          redactSecrets(error.message),
+        );
         return false;
       }
       return true;
@@ -755,7 +791,10 @@ export async function renameThread(
         await jitterSleep429();
         continue;
       }
-      console.warn("[chat-store] renameThread skipped:", err?.message || err);
+      console.warn(
+        "[chat-store] renameThread skipped:",
+        redactSecrets(err?.message || err),
+      );
       return false;
     }
   }
@@ -811,7 +850,10 @@ export async function updateThreadPrompt(
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] updateThreadPrompt failed:", error.message);
+        console.error(
+          "[chat-store] updateThreadPrompt failed:",
+          redactSecrets(error.message),
+        );
         return false;
       }
       return true;
@@ -822,7 +864,7 @@ export async function updateThreadPrompt(
       }
       console.warn(
         "[chat-store] updateThreadPrompt skipped:",
-        err?.message || err,
+        redactSecrets(err?.message || err),
       );
       return false;
     }

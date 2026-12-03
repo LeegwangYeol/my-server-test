@@ -702330,7 +702330,7 @@ function sliceWellFormedUtf16(raw, maxUnits) {
 }
 function redactSecrets(raw, maxChars = 300) {
   const str = toWellFormedUtf16(typeof raw === "string" ? raw : String(raw ?? ""));
-  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(
+  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]{10,}/g, "[REDACTED]").replace(/\bGOCSPX-[A-Za-z0-9_-]{8,}/g, "[REDACTED]").replace(/\b1\/\/[A-Za-z0-9._-]{10,}/g, "[REDACTED]").replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsbp_[A-Za-z0-9]{20,}\b/g, "[REDACTED]").replace(
     /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
     "[REDACTED]"
   ).replace(
@@ -702340,7 +702340,7 @@ function redactSecrets(raw, maxChars = 300) {
     /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
     "$1[REDACTED]$2"
   ).replace(
-    /([?&](?:key|api_key|apikey|access_token|token|secret)=)[^&\s"']+/gi,
+    /([?&](?:key|api_key|apikey|access_token|refresh_token|client_secret|token|secret|password)=)[^&\s"']+/gi,
     "$1[REDACTED]"
   ).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ").trim();
   return redacted.length > maxChars ? `${sliceWellFormedUtf16(redacted, maxChars)}...` : redacted;
@@ -712665,7 +712665,7 @@ var OpenAICompatibleProvider = class {
           continue;
         }
       }
-      const text = await safeText(resp);
+      const text = await safeText(resp, 8192, 3e3, signal);
       const httpErr = new Error(
         `[${this.name}] ${resp.status} ${resp.statusText}: ${text.slice(0, 300)}`
       );
@@ -712820,13 +712820,19 @@ function abortError() {
     });
   }
 }
-async function safeText(resp, maxBytes = 8192, timeoutMs = 3e3) {
+async function safeText(resp, maxBytes = 8192, timeoutMs = 3e3, signal) {
+  if (signal?.aborted) {
+    void resp.body?.cancel().catch(() => {
+    });
+    throw signalAbortError(signal, "error response");
+  }
   if (!resp.body) return "";
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let text = "";
   let totalBytes = 0;
   let timer;
+  let onAbort;
   try {
     const readDeadline = new Promise((_, reject) => {
       timer = setTimeout(() => {
@@ -712834,10 +712840,25 @@ async function safeText(resp, maxBytes = 8192, timeoutMs = 3e3) {
         });
         reject(new Error("ERROR_BODY_TIMEOUT"));
       }, timeoutMs);
+      if (signal) {
+        onAbort = () => {
+          void reader.cancel().catch(() => {
+          });
+          reject(signalAbortError(signal, "error response"));
+        };
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }
     });
     while (true) {
       const { done, value } = await Promise.race([reader.read(), readDeadline]);
       if (done) {
+        if (signal?.aborted) {
+          throw signalAbortError(signal, "error response");
+        }
         text += decoder.decode();
         break;
       }
@@ -712854,10 +712875,19 @@ async function safeText(resp, maxBytes = 8192, timeoutMs = 3e3) {
       }
     }
     return text;
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) {
+      throw signalAbortError(signal, "error response");
+    }
+    if (isAbortError(err) || err?.code === "DEADLINE_TIMEOUT") {
+      throw err;
+    }
     return text || "<unreadable body>";
   } finally {
     if (timer !== void 0) clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
     try {
       await reader.cancel().catch(() => {
       });
@@ -714871,7 +714901,7 @@ var UpstashRedisKeyStore = class {
       this.queueLeaseRemoval(keyId, leaseToken);
       clearPendingGraduationOnError();
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
-      this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
+      this.queueCooldownReconciliationIfNeeded(keyId, statusCode, cooldown);
       return;
     }
     let l1CanaryGraduatedOnRelease = false;
@@ -714924,7 +714954,7 @@ var UpstashRedisKeyStore = class {
       this.queueLeaseRemoval(keyId, leaseToken);
       clearPendingGraduationOnError();
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
-      this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
+      this.queueCooldownReconciliationIfNeeded(keyId, statusCode, cooldown);
     }
   }
   /**
@@ -715228,8 +715258,8 @@ var UpstashRedisKeyStore = class {
     }
     set.add(leaseToken);
   }
-  queueCooldownReconciliationIfNeeded(keyId, statusCode) {
-    if (statusCode === 429 || statusCode >= 500 || statusCode === 408) {
+  queueCooldownReconciliationIfNeeded(keyId, statusCode, cooldown = 0) {
+    if (statusCode === 429 || statusCode >= 500 || statusCode === 408 || statusCode === 0 && cooldown > 0) {
       this.pendingCooldownReconciliations.add(keyId);
     }
   }
@@ -716014,7 +716044,10 @@ async function createThread(widgetId) {
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] createThread failed:", error.message);
+        console.error(
+          "[chat-store] createThread failed:",
+          redactSecrets(error.message)
+        );
         return null;
       }
       return data?.id ?? null;
@@ -716025,7 +716058,7 @@ async function createThread(widgetId) {
       }
       console.warn(
         "[chat-store] createThread database query failed or skipped:",
-        err?.message || err
+        redactSecrets(err?.message || err)
       );
       return null;
     }
@@ -716046,7 +716079,10 @@ async function getThread(threadId, widgetId) {
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] getThread failed:", error.message);
+        console.error(
+          "[chat-store] getThread failed:",
+          redactSecrets(error.message)
+        );
         return null;
       }
       return data ?? null;
@@ -716057,7 +716093,7 @@ async function getThread(threadId, widgetId) {
       }
       console.warn(
         "[chat-store] getThread database query skipped:",
-        err?.message || err
+        redactSecrets(err?.message || err)
       );
       return null;
     }
@@ -716077,7 +716113,10 @@ async function listMessages(threadId, limit = 50) {
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] listMessages failed:", error.message);
+        console.error(
+          "[chat-store] listMessages failed:",
+          redactSecrets(error.message)
+        );
       } else if (data) {
         rows = data.slice().reverse();
       }
@@ -716089,7 +716128,7 @@ async function listMessages(threadId, limit = 50) {
       }
       console.warn(
         "[chat-store] listMessages database query failed or skipped:",
-        err?.message || err
+        redactSecrets(err?.message || err)
       );
       break;
     }
@@ -716216,7 +716255,7 @@ var defaultDbInsert = async (payload) => {
       }
       console.error(
         "[chat-store] processDbQueue permanent non-retriable error:",
-        error.message
+        redactSecrets(error.message)
       );
       return true;
     }
@@ -716227,7 +716266,7 @@ var defaultDbInsert = async (payload) => {
     }
     console.error(
       "[chat-store] processDbQueue permanent error:",
-      err?.message || err
+      redactSecrets(err?.message || err)
     );
     return true;
   }
@@ -716256,7 +716295,10 @@ async function listWidgets(limit = 1e3) {
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] listWidgets failed:", error.message);
+        console.error(
+          "[chat-store] listWidgets failed:",
+          redactSecrets(error.message)
+        );
         return [];
       }
       const rows = data ?? [];
@@ -716283,7 +716325,10 @@ async function listWidgets(limit = 1e3) {
         await jitterSleep429();
         continue;
       }
-      console.warn("[chat-store] listWidgets skipped:", err?.message || err);
+      console.warn(
+        "[chat-store] listWidgets skipped:",
+        redactSecrets(err?.message || err)
+      );
       return [];
     }
   }
@@ -716304,7 +716349,10 @@ async function listThreads(widgetId, limit = 100) {
       await jitterSleep429();
     }
     if (error) {
-      console.error("[chat-store] listThreads failed:", error.message);
+      console.error(
+        "[chat-store] listThreads failed:",
+        redactSecrets(error.message)
+      );
       return [];
     }
     const rows = threads ?? [];
@@ -716322,7 +716370,7 @@ async function listThreads(widgetId, limit = 100) {
     if (msgErr) {
       console.error(
         "[chat-store] listThreads messages query failed:",
-        msgErr.message
+        redactSecrets(msgErr.message)
       );
     }
     const byThread = /* @__PURE__ */ new Map();
@@ -716361,7 +716409,10 @@ async function listThreads(widgetId, limit = 100) {
       };
     });
   } catch (err) {
-    console.warn("[chat-store] listThreads skipped:", err?.message || err);
+    console.warn(
+      "[chat-store] listThreads skipped:",
+      redactSecrets(err?.message || err)
+    );
     return [];
   }
 }
@@ -716381,7 +716432,10 @@ async function renameThread(threadId, widgetId, title) {
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] renameThread failed:", error.message);
+        console.error(
+          "[chat-store] renameThread failed:",
+          redactSecrets(error.message)
+        );
         return false;
       }
       return true;
@@ -716390,7 +716444,10 @@ async function renameThread(threadId, widgetId, title) {
         await jitterSleep429();
         continue;
       }
-      console.warn("[chat-store] renameThread skipped:", err?.message || err);
+      console.warn(
+        "[chat-store] renameThread skipped:",
+        redactSecrets(err?.message || err)
+      );
       return false;
     }
   }
@@ -716420,7 +716477,10 @@ async function updateThreadPrompt(threadId, widgetId, patch) {
           await jitterSleep429();
           continue;
         }
-        console.error("[chat-store] updateThreadPrompt failed:", error.message);
+        console.error(
+          "[chat-store] updateThreadPrompt failed:",
+          redactSecrets(error.message)
+        );
         return false;
       }
       return true;
@@ -716431,7 +716491,7 @@ async function updateThreadPrompt(threadId, widgetId, patch) {
       }
       console.warn(
         "[chat-store] updateThreadPrompt skipped:",
-        err?.message || err
+        redactSecrets(err?.message || err)
       );
       return false;
     }
@@ -716628,7 +716688,7 @@ async function listWidgetsRegistered() {
         }
         console.error(
           "[widget-store] listWidgetsRegistered failed:",
-          error.message
+          redactSecrets(error.message)
         );
         return [];
       }
@@ -716642,7 +716702,7 @@ async function listWidgetsRegistered() {
       }
       console.warn(
         "[widget-store] listWidgetsRegistered skipped:",
-        err?.message || err
+        redactSecrets(err?.message || err)
       );
       return [];
     }
@@ -716798,7 +716858,10 @@ async function deleteWidget(id) {
           );
           continue;
         }
-        console.error("[widget-store] deleteWidget failed:", error.message);
+        console.error(
+          "[widget-store] deleteWidget failed:",
+          redactSecrets(error.message)
+        );
         return false;
       }
       invalidateWidgetCache(trimmed);
@@ -716810,7 +716873,10 @@ async function deleteWidget(id) {
         );
         continue;
       }
-      console.warn("[widget-store] deleteWidget skipped:", err?.message || err);
+      console.warn(
+        "[widget-store] deleteWidget skipped:",
+        redactSecrets(err?.message || err)
+      );
       return false;
     }
   }
@@ -717617,6 +717683,16 @@ var v2WidgetEndpoints = async (app) => {
               code: "HANDSHAKE_FAILED"
             };
           }
+        }
+        if (abortController.signal.aborted) {
+          detachRequestAbort();
+          if (handshakeResult) {
+            handshakeResult.cleanupAttempt?.();
+            void handshakeResult.response?.body?.cancel?.().catch(() => {
+            });
+          }
+          set.status = 499;
+          return { success: false, error: "Client aborted request." };
         }
         let streamEntered = false;
         try {
@@ -718449,7 +718525,10 @@ function getTransporter() {
     socketTimeout: SMTP_SOCKET_TIMEOUT_MS
   });
   transport.on("error", (err) => {
-    console.error("[lib/mail/naver] Transporter background error:", err?.message || err);
+    console.error(
+      "[lib/mail/naver] Transporter background error:",
+      redactSecrets(err?.message || err)
+    );
     if (cached === transport) {
       cached = null;
       cachedSig = null;
@@ -718563,11 +718642,7 @@ async function sendNaverMail(input, options) {
   } catch (err) {
     resetTransporterCache();
     const rawMsg = err instanceof Error ? err.message : String(err);
-    const safeLogMsg = rawMsg.replace(
-      /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
-      "$1[REDACTED]$2"
-    ).replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").slice(0, 300);
-    console.error("[lib/mail/naver] sendNaverMail error:", safeLogMsg);
+    console.error("[lib/mail/naver] sendNaverMail error:", redactSecrets(rawMsg));
     throw explainSmtpError(err);
   }
 }
@@ -718612,14 +718687,14 @@ var v2MailEndpoints = async (app) => {
           set.status = 401;
           return { success: false, error: "unauthorized" };
         }
-        const to = (body?.to ?? "").trim();
+        const to = toWellFormedUtf16(body?.to ?? "").trim();
         const subject = toWellFormedUtf16(body?.subject ?? "").trim();
         if (!to) {
           set.status = 400;
           return { success: false, error: "to required" };
         }
         const recipients = to.split(",").map((s) => s.trim()).filter(Boolean);
-        const emailRegex = /^[^\s@<>",;\x00-\x1f\x7f]+@[^\s@<>",;\x00-\x1f\x7f]+\.[^\s@<>",;\x00-\x1f\x7f]+$/;
+        const emailRegex = /^[^\s@<>",;\x00-\x1f\x7f\ufffd]+@[^\s@<>",;\x00-\x1f\x7f\ufffd]+\.[^\s@<>",;\x00-\x1f\x7f\ufffd]+$/;
         if (recipients.length === 0 || recipients.some((addr) => addr.length > 320 || !emailRegex.test(addr))) {
           set.status = 400;
           return { success: false, error: "invalid email format" };
@@ -720903,6 +720978,9 @@ var createApp = async (serverless = false) => {
         request,
         isPublicWidgetMp ? 16384 : MAX_REQUEST_BODY_SIZE
       );
+      if (normMpPath === "/v2/admin/db/migrate") {
+        return mpText || "multipart/form-data";
+      }
       if (mpText.length > 0) {
         return mpText;
       }
@@ -721039,7 +721117,13 @@ var createApp = async (serverless = false) => {
         if (text.length > 4e3) {
           throw new Error("PAYLOAD_TOO_LARGE");
         }
-        const { duplicateValues } = inspectRootJsonObject(text, reqPath);
+        const { protoPayloadChars, duplicateValues } = inspectRootJsonObject(
+          text,
+          reqPath
+        );
+        if (protoPayloadChars > 0) {
+          return "__proto__";
+        }
         if (duplicateValues.size > 0) {
           const rec = parsed;
           for (const [dupKey, vals] of duplicateValues.entries()) {
@@ -721086,6 +721170,12 @@ var createApp = async (serverless = false) => {
         return {};
       }
       const text = await readBoundedBodyText(request, MAX_REQUEST_BODY_SIZE);
+      if (reqFormPath === "/v2/admin/db/migrate") {
+        if (text.length > 4e3) {
+          throw new Error("PAYLOAD_TOO_LARGE");
+        }
+        return "application/x-www-form-urlencoded";
+      }
       const isPublicWidgetForm = reqFormPath === "/v2/ask" || reqFormPath === "/v2/widget/create-thread" || reqFormPath === "/v2/widget/view";
       const maxFormPairs = isPublicWidgetForm ? reqFormPath === "/v2/ask" ? 32 : 12 : 256;
       if (isPublicWidgetForm) {

@@ -54,14 +54,14 @@ export const v2MailEndpoints = async (app: any) => {
           return { success: false, error: "unauthorized" };
         }
 
-        const to = (body?.to ?? "").trim();
+        const to = toWellFormedUtf16(body?.to ?? "").trim();
         const subject = toWellFormedUtf16(body?.subject ?? "").trim();
         if (!to) {
           set.status = 400;
           return { success: false, error: "to required" };
         }
         const recipients = to.split(",").map((s) => s.trim()).filter(Boolean);
-        const emailRegex = /^[^\s@<>",;\x00-\x1f\x7f]+@[^\s@<>",;\x00-\x1f\x7f]+\.[^\s@<>",;\x00-\x1f\x7f]+$/;
+        const emailRegex = /^[^\s@<>",;\x00-\x1f\x7f\ufffd]+@[^\s@<>",;\x00-\x1f\x7f\ufffd]+\.[^\s@<>",;\x00-\x1f\x7f\ufffd]+$/;
         if (
           recipients.length === 0 ||
           recipients.some((addr) => addr.length > 320 || !emailRegex.test(addr))
