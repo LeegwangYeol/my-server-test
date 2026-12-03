@@ -451,7 +451,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
         // Retry-After 가 서버리스 예산보다 길면 기다리지 않고 바로 실패시킨다.
       }
 
-      const text = await safeText(resp);
+      const text = await safeText(resp, 8_192, 3_000, signal);
       const httpErr: Error & {
         status?: number;
         statusCode?: number;
@@ -661,13 +661,23 @@ function abortError(): Error {
   }
 }
 
-async function safeText(resp: Response, maxBytes = 8_192, timeoutMs = 3_000): Promise<string> {
+async function safeText(
+  resp: Response,
+  maxBytes = 8_192,
+  timeoutMs = 3_000,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (signal?.aborted) {
+    void resp.body?.cancel().catch(() => {});
+    throw signalAbortError(signal, "error response");
+  }
   if (!resp.body) return "";
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let text = "";
   let totalBytes = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
 
   try {
     const readDeadline = new Promise<never>((_, reject) => {
@@ -675,11 +685,25 @@ async function safeText(resp: Response, maxBytes = 8_192, timeoutMs = 3_000): Pr
         void reader.cancel().catch(() => {});
         reject(new Error("ERROR_BODY_TIMEOUT"));
       }, timeoutMs);
+      if (signal) {
+        onAbort = () => {
+          void reader.cancel().catch(() => {});
+          reject(signalAbortError(signal, "error response"));
+        };
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }
     });
 
     while (true) {
       const { done, value } = await Promise.race([reader.read(), readDeadline]);
       if (done) {
+        if (signal?.aborted) {
+          throw signalAbortError(signal, "error response");
+        }
         text += decoder.decode();
         break;
       }
@@ -695,10 +719,19 @@ async function safeText(resp: Response, maxBytes = 8_192, timeoutMs = 3_000): Pr
       }
     }
     return text;
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) {
+      throw signalAbortError(signal, "error response");
+    }
+    if (isAbortError(err) || (err as { code?: string })?.code === "DEADLINE_TIMEOUT") {
+      throw err;
+    }
     return text || "<unreadable body>";
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
     try {
       await reader.cancel().catch(() => {});
       reader.releaseLock();

@@ -338,7 +338,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
       this.queueLeaseRemoval(keyId, leaseToken);
       clearPendingGraduationOnError();
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
-      this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
+      this.queueCooldownReconciliationIfNeeded(keyId, statusCode, cooldown);
       return;
     }
 
@@ -413,7 +413,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
       this.queueLeaseRemoval(keyId, leaseToken);
       clearPendingGraduationOnError();
       await this.queuePermanentExhaustionIfNeeded(keyId, statusCode, errMsg);
-      this.queueCooldownReconciliationIfNeeded(keyId, statusCode);
+      this.queueCooldownReconciliationIfNeeded(keyId, statusCode, cooldown);
     }
   }
 
@@ -762,8 +762,17 @@ export class UpstashRedisKeyStore implements IKeyStore {
     set.add(leaseToken);
   }
 
-  private queueCooldownReconciliationIfNeeded(keyId: string, statusCode: number): void {
-    if (statusCode === 429 || statusCode >= 500 || statusCode === 408) {
+  private queueCooldownReconciliationIfNeeded(
+    keyId: string,
+    statusCode: number,
+    cooldown = 0
+  ): void {
+    if (
+      statusCode === 429 ||
+      statusCode >= 500 ||
+      statusCode === 408 ||
+      (statusCode === 0 && cooldown > 0)
+    ) {
       this.pendingCooldownReconciliations.add(keyId);
     }
   }

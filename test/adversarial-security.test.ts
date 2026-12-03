@@ -2306,6 +2306,177 @@ describe("Adversarial Security Test Suite (Requirement R2)", () => {
         );
         expect(resMultiAuxEscapeBomb.status).toBe(413);
       });
+
+      test("2026-12-04 Hardening: reconciles Upstash fail-open network drops (status=0, cooldown>0), aborts single-key tarpitted error bodies on deadline (504), and redacts DB store log secrets", async () => {
+        const fs = await import("node:fs");
+        const path = await import("node:path");
+        const { UpstashRedisKeyStore } = await import(
+          "../lib/llm/key-manager/stores/upstash-redis"
+        );
+        const { OpenAICompatibleProvider } = await import(
+          "../lib/llm/openai-compatible"
+        );
+
+        // 1. Upstash fail-open status=0 network-drop reconciliation (2 drops offline + 3rd drop on recovery -> TRANSIENT_BACKOFF in Redis)
+        const redisHashes = new Map<string, Record<string, string>>();
+        let redisDown = false;
+        const origFetch = globalThis.fetch;
+        try {
+          globalThis.fetch = (async (input: any, init?: RequestInit) => {
+            const url = String(input);
+            if (redisDown) {
+              throw new TypeError("fetch failed: Upstash offline");
+            }
+            const body = JSON.parse(String(init?.body || "[]"));
+            if (url.endsWith("/pipeline")) {
+              return new Response(
+                JSON.stringify(
+                  body.map((cmd: string[]) => {
+                    const op = cmd[0]?.toUpperCase();
+                    if (op === "HSET") {
+                      const key = cmd[1];
+                      const h = redisHashes.get(key) || {};
+                      for (let i = 2; i < cmd.length; i += 2) {
+                        h[cmd[i]] = String(cmd[i + 1]);
+                      }
+                      redisHashes.set(key, h);
+                      return { result: 1 };
+                    }
+                    if (op === "HSETNX") {
+                      const key = cmd[1];
+                      const h = redisHashes.get(key) || {};
+                      if (!(cmd[2] in h)) h[cmd[2]] = String(cmd[3]);
+                      redisHashes.set(key, h);
+                      return { result: 1 };
+                    }
+                    return { result: "OK" };
+                  }),
+                ),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+            if (url.endsWith("/eval")) {
+              const [_script, _numKeys, keyArg, ...argv] = body;
+              if (argv.length === 4) {
+                return new Response(
+                  JSON.stringify({ result: ["k-nd", "k-nd:1:tok"] }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              const hashKey = String(keyArg).startsWith("openrouter:key:")
+                ? String(keyArg)
+                : `openrouter:key:${keyArg}`;
+              const status = Number(argv[1] ?? 0);
+              const cd = Number(argv[2] ?? 0);
+              const minConsec = Number(argv[5] ?? 0);
+              const h = redisHashes.get(hashKey) || {
+                state: "ACTIVE",
+                consecutive_failures: "0",
+              };
+              if (status >= 500 || (status === 0 && cd > 0) || status === 408) {
+                let fails = Number(h.consecutive_failures || "0") + 1;
+                if (minConsec > fails) fails = minConsec;
+                h.consecutive_failures = String(fails);
+                if (fails >= 3) {
+                  h.state = "TRANSIENT_BACKOFF";
+                  h.cooldown_until = String(Date.now() + cd);
+                }
+                h.last_error_code = String(status);
+                redisHashes.set(hashKey, h);
+              }
+              return new Response(JSON.stringify({ result: "OK" }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
+          }) as any;
+
+          const store = new UpstashRedisKeyStore(
+            "https://mock-upstash-20261204.local",
+            "tok",
+            { breakerDurationMs: 35 },
+          );
+          await store.syncKeys([
+            { id: "k-nd", apiKey: "sk-nd", tier: 0, weight: 10, maxConcurrency: 5 },
+          ]);
+
+          redisDown = true;
+          const l1a = await store.reserveKey();
+          await store.releaseKey(l1a!.keyId, l1a!.leaseToken, 0, 2000, "ECONNRESET #1");
+          const l1b = await store.reserveKey();
+          await store.releaseKey(l1b!.keyId, l1b!.leaseToken, 0, 2000, "ECONNRESET #2");
+
+          await new Promise((r) => setTimeout(r, 45));
+          redisDown = false;
+
+          const l2c = await store.reserveKey();
+          await store.releaseKey(l2c!.keyId, l2c!.leaseToken, 0, 2000, "ECONNRESET #3");
+
+          const redisState = redisHashes.get("openrouter:key:k-nd");
+          expect(redisState?.state).toBe("TRANSIENT_BACKOFF");
+          expect(redisState?.consecutive_failures).toBe("3");
+          expect(redisState?.last_error_code).toBe("0");
+        } finally {
+          globalThis.fetch = origFetch;
+        }
+
+        // 2. Single-key OpenAICompatibleProvider aborts stalled non-2xx error body immediately on deadline TimeoutError (504)
+        const origFetchTarpit = globalThis.fetch;
+        try {
+          globalThis.fetch = (async () => {
+            const stalledBody = new ReadableStream<Uint8Array>({ start() {} });
+            return new Response(stalledBody, { status: 400, statusText: "Bad Request" });
+          }) as any;
+
+          const prov = new OpenAICompatibleProvider({
+            name: "single-err-tarpit",
+            baseUrl: "https://mock-tarpit-20261204.local",
+            apiKey: "sk-test-tarpit-123456",
+            defaultModel: "gpt-4o-mini",
+          });
+          const ctrl = new AbortController();
+          const t0 = Date.now();
+          setTimeout(() => {
+            ctrl.abort(
+              Object.assign(new Error("Operation timed out after 30ms"), {
+                name: "TimeoutError",
+              }),
+            );
+          }, 30);
+
+          let errCaught: any = null;
+          try {
+            await prov.preStreamHandshake(
+              { messages: [{ role: "user", content: "probe" }] },
+              ctrl.signal,
+            );
+          } catch (e) {
+            errCaught = e;
+          }
+          const elapsed = Date.now() - t0;
+          expect(errCaught).toBeTruthy();
+          expect(errCaught.name).toBe("TimeoutError");
+          expect(errCaught.statusCode).toBe(504);
+          expect(errCaught.code).toBe("DEADLINE_TIMEOUT");
+          expect(elapsed).toBeLessThan(500);
+        } finally {
+          globalThis.fetch = origFetchTarpit;
+        }
+
+        // 3. widget-store.ts & chat-store.ts redact database error logs against DSN / sb_secret_* leaks
+        const widgetStoreSrc = fs.readFileSync(
+          path.resolve(__dirname, "../lib/widget-store.ts"),
+          "utf-8",
+        );
+        const chatStoreSrc = fs.readFileSync(
+          path.resolve(__dirname, "../lib/chat-store.ts"),
+          "utf-8",
+        );
+        expect(widgetStoreSrc).not.toContain("error.message,\n        );");
+        expect(chatStoreSrc).not.toContain("error.message);");
+        expect(chatStoreSrc).toContain("redactSecrets(error.message)");
+      });
     });
   });
 });
