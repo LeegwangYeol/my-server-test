@@ -10,6 +10,7 @@ export interface HandshakeResult {
   response: Response;
   keyId: string;
   leaseToken: string;
+  cleanupAttempt?: () => Promise<void> | void;
 }
 
 export class KeyManagerError extends Error {

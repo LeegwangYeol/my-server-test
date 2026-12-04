@@ -319,7 +319,8 @@ export class UpstashRedisKeyStore implements IKeyStore {
         statusCode === 401 ||
         statusCode === 403 ||
         statusCode >= 500 ||
-        statusCode === 408
+        statusCode === 408 ||
+        (statusCode === 0 && cooldown > 0)
       ) {
         this.pendingCanaryGraduations.delete(keyId);
       }
@@ -570,6 +571,8 @@ export class UpstashRedisKeyStore implements IKeyStore {
       const activeLeases = this.memoryFallback.getActiveLeasesSnapshot();
       const pipeline: any[][] = [];
       const brokenAccounts = new Set<string>();
+      const cooldownStatesToEval: KeyRuntimeState[] = [];
+      const warmupStatesToEval: KeyRuntimeState[] = [];
       for (const st of states) {
         if (this.pendingPermanentExhaustions.has(st.id)) {
           // Will be flushed with full sibling handling in flushPendingExhaustionsToRedis()
@@ -595,24 +598,11 @@ export class UpstashRedisKeyStore implements IKeyStore {
           Number.isFinite(st.cooldownUntil) &&
           st.cooldownUntil > now
         ) {
-          pipeline.push([
-            'HSET',
-            `openrouter:key:${st.id}`,
-            'state',
-            st.status,
-            'cooldown_until',
-            String(Math.floor(st.cooldownUntil)),
-            'consecutive_429s',
-            String(Math.max(0, Math.floor(st.consecutive429s || 0))),
-            'consecutive_failures',
-            String(Math.max(0, Math.floor(st.consecutiveFailures || 0))),
-          ]);
-        } else if (st.status === 'WARMUP') {
-          const warmupFields: string[] = ['state', 'WARMUP'];
-          if (st.canaryToken) {
-            warmupFields.push('canary_token', st.canaryToken);
+          if (!this.pendingCooldownReconciliations.has(st.id)) {
+            cooldownStatesToEval.push(st);
           }
-          pipeline.push(['HSET', `openrouter:key:${st.id}`, ...warmupFields]);
+        } else if (st.status === 'WARMUP') {
+          warmupStatesToEval.push(st);
         } else if (
           st.status === 'ACTIVE' &&
           ((st.consecutiveFailures || 0) > 0 || (st.consecutive429s || 0) > 0)
@@ -640,6 +630,40 @@ export class UpstashRedisKeyStore implements IKeyStore {
       }
       if (pipeline.length > 0) {
         await this.execPipeline(pipeline);
+      }
+      // Atomically guard RATE_LIMITED / TRANSIENT_BACKOFF / WARMUP L1 reconciliations so
+      // an EXHAUSTED (402/401) or DISABLED key written in Redis by a peer microVM is NEVER resurrected.
+      for (const st of cooldownStatesToEval) {
+        const remainMs = Math.max(1000, Math.floor(st.cooldownUntil - Date.now()));
+        const syncStatus = st.status === 'RATE_LIMITED' ? 429 : (st.lastStatusCode ?? 503);
+        const minConsecCount =
+          st.status === 'TRANSIENT_BACKOFF'
+            ? Math.max(3, Math.floor(st.consecutiveFailures || 3))
+            : Math.max(1, Math.floor(st.consecutive429s || 1));
+        await this.evalLua(
+          RELEASE_KEY_LUA,
+          [`openrouter:key:${st.id}`],
+          [
+            `reconcile:${st.id}:${now}`,
+            syncStatus,
+            remainMs,
+            sliceWellFormedUtf16(st.lastErrorMessage ?? 'Reconciled L1 state', 200),
+            '0',
+            String(minConsecCount),
+          ]
+        );
+      }
+      for (const st of warmupStatesToEval) {
+        const warmupLua = `
+local cur = redis.call('HGET', KEYS[1], 'state') or 'ACTIVE'
+if cur ~= 'EXHAUSTED' and cur ~= 'DISABLED' then
+  redis.call('HSET', KEYS[1], 'state', 'WARMUP')
+  if ARGV[1] ~= '' then
+    redis.call('HSET', KEYS[1], 'canary_token', ARGV[1])
+  end
+end
+return 'OK'`;
+        await this.evalLua(warmupLua, [`openrouter:key:${st.id}`], [st.canaryToken ?? '']);
       }
       this.needsL1Reconcile = false;
     })().finally(() => {

@@ -90,6 +90,9 @@ describe("Adversarial Security Test Suite (Requirement R2)", () => {
   let app: App;
 
   beforeAll(async () => {
+    delete process.env.LLM_API_KEY;
+    delete process.env.LLM_API_KEYS;
+    delete process.env.OPENROUTER_API_KEYS;
     app = await createApp(true);
   });
 
@@ -2476,6 +2479,209 @@ describe("Adversarial Security Test Suite (Requirement R2)", () => {
         expect(widgetStoreSrc).not.toContain("error.message,\n        );");
         expect(chatStoreSrc).not.toContain("error.message);");
         expect(chatStoreSrc).toContain("redactSecrets(error.message)");
+      });
+
+      test("2026-12-05 Hardening: reclaims ZSET lease (ZCARD == 0) on pre-stream handshake abort race in /v2/ask and protects Redis EXHAUSTED/DISABLED keys during reconcileL1StatesToRedis()", async () => {
+        const { RotatingLLMProvider } = await import("../lib/llm/rotating-provider");
+        const { MemoryKeyStore } = await import(
+          "../lib/llm/key-manager/stores/memory"
+        );
+        const {
+          getKeyStore,
+          resetCachedProviderForTesting,
+        } = await import("../lib/llm/factory");
+        const { UpstashRedisKeyStore } = await import(
+          "../lib/llm/key-manager/stores/upstash-redis"
+        );
+
+        // 1. Pre-stream abort race between preStreamHandshake() completion and ReadableStream entry MUST reclaim ZSET lease (ZCARD == 0)
+        const origFetchRace = globalThis.fetch;
+        const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+        const raceCtrl = new AbortController();
+        try {
+          process.env.OPENROUTER_API_KEYS = JSON.stringify([
+            { id: "k-race-1", apiKey: "sk-or-race-123456", accountId: "acc-race", tier: 0, weight: 10, maxConcurrency: 5 },
+          ]);
+          resetCachedProviderForTesting();
+          const store = getKeyStore();
+
+          globalThis.fetch = (async (input: any, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.url;
+            if (String(url).includes("openrouter.ai")) {
+              // Schedule client abort on microtask right after upstream 200 OK headers resolve
+              // so acknowledgeHandshake() completes and abort fires right before /v2/ask enters streamFromHandshake()
+              setTimeout(() => raceCtrl.abort(), 0);
+              const sseStream = new ReadableStream<Uint8Array>({
+                start(c) {
+                  c.enqueue(
+                    new TextEncoder().encode(
+                      'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
+                    ),
+                  );
+                },
+              });
+              return new Response(sseStream, {
+                status: 200,
+                headers: { "content-type": "text/event-stream" },
+              });
+            }
+            return origFetchRace(input, init);
+          }) as any;
+
+          // Also directly verify RotatingLLMProvider.preStreamHandshake cleanupAttempt contract
+          const directMem = new MemoryKeyStore();
+          const cfgMap = new Map([
+            [
+              "k-direct",
+              { id: "k-direct", apiKey: "sk-or-direct-123456", tier: 0, weight: 10, maxConcurrency: 3 },
+            ],
+          ]);
+          await directMem.syncKeys(Array.from(cfgMap.values()));
+          const directProv = new RotatingLLMProvider(directMem, cfgMap);
+          const hs = await directProv.preStreamHandshake({
+            messages: [{ role: "user", content: "probe" }],
+          });
+          expect(await directMem.getActiveLeaseCount("k-direct")).toBe(1);
+          expect(typeof hs.cleanupAttempt).toBe("function");
+          await hs.cleanupAttempt?.();
+          expect(await directMem.getActiveLeaseCount("k-direct")).toBe(0);
+          const directState = (await directMem.getAllStates()).find(
+            (s) => s.id === "k-direct",
+          );
+          expect(directState?.lastStatusCode).toBe(499);
+
+          // Full /v2/ask endpoint race verification
+          const askRes = await app.handle(
+            new Request("http://localhost/v2/ask", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                widgetId: VALID_WIDGET_ID,
+                message: "Pre-stream abort race test",
+              }),
+              signal: raceCtrl.signal,
+            }),
+          );
+          if (askRes.body) {
+            await askRes.body.cancel().catch(() => {});
+          }
+          expect([200, 499]).toContain(askRes.status);
+          await new Promise((r) => setTimeout(r, 15));
+          expect(await store.getActiveLeaseCount("k-race-1")).toBe(0);
+        } finally {
+          globalThis.fetch = origFetchRace;
+          if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+          else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+          resetCachedProviderForTesting();
+        }
+
+        // 2. UpstashRedisKeyStore.reconcileL1StatesToRedis() NEVER overwrites peer-microVM EXHAUSTED / DISABLED states in Redis
+        const origFetchSync = globalThis.fetch;
+        try {
+          let redisAvailable = false;
+          const redisStore = new Map<string, Record<string, string>>([
+            [
+              "openrouter:key:k-peer-402",
+              { state: "EXHAUSTED", last_error_code: "402", last_error_message: "Peer microVM wallet empty" },
+            ],
+            [
+              "openrouter:key:k-peer-disabled",
+              { state: "DISABLED", last_error_code: "0", last_error_message: "Operator disabled" },
+            ],
+          ]);
+
+          globalThis.fetch = (async (input: any, init?: RequestInit) => {
+            const u = String(typeof input === "string" ? input : input.url);
+            if (!u.includes("mock-upstash-20261205.local")) {
+              return origFetchSync(input, init);
+            }
+            if (!redisAvailable) {
+              return new Response("Cold start timeout", { status: 504 });
+            }
+            const parsed = JSON.parse(String(init?.body ?? "[]"));
+            if (u.endsWith("/pipeline")) {
+              const out = parsed.map((cmd: string[]) => {
+                const op = String(cmd[0] ?? "").toUpperCase();
+                if (op === "HSET") {
+                  const hk = cmd[1];
+                  const cur = redisStore.get(hk) || {};
+                  for (let i = 2; i < cmd.length; i += 2) {
+                    cur[cmd[i]] = String(cmd[i + 1]);
+                  }
+                  redisStore.set(hk, cur);
+                } else if (op === "HSETNX") {
+                  const hk = cmd[1];
+                  const cur = redisStore.get(hk) || {};
+                  if (!(cmd[2] in cur)) cur[cmd[2]] = String(cmd[3]);
+                  redisStore.set(hk, cur);
+                }
+                return { result: "OK" };
+              });
+              return new Response(JSON.stringify(out), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (u.endsWith("/eval")) {
+              const script = String(parsed[0] ?? "");
+              if (script.includes("ERR_NO_KEYS_CONFIGURED")) {
+                return new Response(
+                  JSON.stringify({ result: ["k-healthy-peer", "k-healthy-peer:1:tok"] }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              const hkRaw = String(parsed[2] ?? "");
+              const hk = hkRaw.startsWith("openrouter:key:")
+                ? hkRaw
+                : `openrouter:key:${hkRaw}`;
+              const cur = redisStore.get(hk) || { state: "ACTIVE" };
+              // Simulate RELEASE_KEY_LUA & warmupLua guard: preserve EXHAUSTED / DISABLED
+              if (cur.state !== "EXHAUSTED" && cur.state !== "DISABLED") {
+                if (script.includes("ALREADY_RELEASED")) {
+                  const stCode = Number(parsed[4] ?? 0);
+                  if (stCode === 429) cur.state = "RATE_LIMITED";
+                  else if (stCode >= 500) cur.state = "TRANSIENT_BACKOFF";
+                } else if (script.includes("WARMUP")) {
+                  cur.state = "WARMUP";
+                }
+                redisStore.set(hk, cur);
+              }
+              return new Response(JSON.stringify({ result: "OK" }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
+          }) as any;
+
+          const memL1 = new MemoryKeyStore();
+          const upstash = new UpstashRedisKeyStore(
+            "https://mock-upstash-20261205.local",
+            "tok",
+            { timeoutMs: 50, memoryFallback: memL1 },
+          );
+
+          // Cold-start syncKeys fails -> pendingSyncKeys retained
+          await upstash.syncKeys([
+            { id: "k-peer-402", apiKey: "sk-1", accountId: "acc-1", tier: 0, weight: 10, maxConcurrency: 5 },
+            { id: "k-peer-disabled", apiKey: "sk-2", accountId: "acc-2", tier: 0, weight: 10, maxConcurrency: 5 },
+            { id: "k-healthy-peer", apiKey: "sk-3", accountId: "acc-3", tier: 1, weight: 10, maxConcurrency: 5 },
+          ]);
+
+          // Local L1 puts k-peer-402 into RATE_LIMITED and k-peer-disabled into WARMUP
+          await memL1.releaseKey("k-peer-402", "local-rl", 429, 20_000, "Local 429");
+          await memL1.releaseKey("k-peer-disabled", "local-rl2", 429, 1_000, "Local 429");
+          (memL1 as any).records.get("k-peer-disabled").state = "WARMUP";
+
+          // Redis comes back online -> reserveKey flushes pendingSyncKeys + reconcileL1StatesToRedis
+          redisAvailable = true;
+          const got = await upstash.reserveKey();
+          expect(got?.keyId).toBe("k-healthy-peer");
+          expect(redisStore.get("openrouter:key:k-peer-402")?.state).toBe("EXHAUSTED");
+          expect(redisStore.get("openrouter:key:k-peer-disabled")?.state).toBe("DISABLED");
+        } finally {
+          globalThis.fetch = origFetchSync;
+        }
       });
     });
   });

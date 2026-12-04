@@ -42,6 +42,7 @@ export class RotatingLLMProvider implements LLMProvider {
   private readonly perAttemptTimeoutMs: number;
   private readonly chunkTimeoutMs: number;
   private syncPromise: Promise<void> | null = null;
+  private readonly handshakeGuard = new WeakSet<object>();
 
   constructor(
     keyStore: IKeyStore,
@@ -152,6 +153,19 @@ export class RotatingLLMProvider implements LLMProvider {
       );
     }
 
+    handshake.cleanupAttempt = async () => {
+      if (this.handshakeGuard.has(handshake)) return;
+      this.handshakeGuard.add(handshake);
+      void handshake.response.body?.cancel?.().catch(() => {});
+      await this.safeRelease(
+        handshake.keyId,
+        handshake.leaseToken,
+        499,
+        0,
+        "Client disconnected"
+      );
+    };
+
     return handshake;
   }
 
@@ -164,6 +178,7 @@ export class RotatingLLMProvider implements LLMProvider {
     handshake: HandshakeResult,
     clientSignal?: AbortSignal
   ): AsyncIterable<string> {
+    this.handshakeGuard.add(handshake);
     const { response, keyId, leaseToken } = handshake;
 
     if (!response.body) {
