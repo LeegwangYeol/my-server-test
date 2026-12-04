@@ -701779,6 +701779,162 @@ var swagger = async ({
 // src/endpoints/v1/youtube/auth-create.ts
 var import_googleapis = __toESM(require_src8());
 
+// lib/url-guard.ts
+var import_net = __toESM(require("net"));
+function isPrivateOrReservedIpv4Octets(a, b, c = 0) {
+  return a === 0 || a === 10 || a === 127 || a === 100 && b >= 64 && b <= 127 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 0 && (c === 0 || c === 2) || a === 192 && b === 88 && c === 99 || a === 192 && b === 168 || a === 198 && (b === 18 || b === 19 || b === 51 && c === 100) || a === 203 && b === 0 && c === 113 || a >= 224;
+}
+function isBlockedPrivateOrInternalHost(rawHost, options) {
+  let host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "").replace(/\.+$/, "");
+  if (!host || host.includes("..")) return true;
+  if (!host.includes(".") && !host.includes(":")) return true;
+  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "instance-data" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me") || host === "localho.st" || host.endsWith(".localho.st") || host === "lacolhost.com" || host.endsWith(".lacolhost.com") || host === "rbndr.us" || host.endsWith(".rbndr.us") || host === "1u.ms" || host.endsWith(".1u.ms") || host.endsWith(".onion") || host.endsWith(".alt") || host.endsWith(".invalid") || host.endsWith(".in-addr.arpa") || host.endsWith(".ip6.arpa")) {
+    return true;
+  }
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(host)) {
+    if (!import_net.default.isIPv4(host)) return true;
+    const parts = host.split(".").map((x) => Number(x));
+    return isPrivateOrReservedIpv4Octets(parts[0], parts[1], parts[2]);
+  }
+  if (/^[0-9.]+$/.test(host)) {
+    if (!import_net.default.isIPv4(host)) return true;
+    const parts = host.split(".").map((x) => Number(x));
+    return isPrivateOrReservedIpv4Octets(parts[0], parts[1], parts[2]);
+  }
+  if (host.includes(":") || import_net.default.isIPv6(host)) {
+    if (options?.blockAllIpv6) return true;
+    try {
+      const canonical = new URL(`http://[${host}]/`).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      if (!canonical) return true;
+      host = canonical;
+    } catch {
+      return true;
+    }
+    if (host === "::" || host === "::1" || /^::0*[0-9a-f]{1,4}$/.test(host) || /^(?:0+:){7}[0-9a-f]{1,4}$/.test(host) || /^fe[89ab][0-9a-f]:/.test(host) || /^fe[cdef][0-9a-f]:/.test(host) || /^ff[0-9a-f]{2}:/.test(host) || host.startsWith("fc") || host.startsWith("fd") || /^0*64:ff9b:/i.test(host) || host.startsWith("100::") || host.startsWith("2001::") || /^2001:0+:/i.test(host) || /^2001:0*1[0-9a-f]:/i.test(host) || /^2001:0*2:/i.test(host) || /^2001:0*2[0-9a-f]:/i.test(host) || /^2001:0*db8(?::|$)/i.test(host) || /^3fff:(?::|0*[0-9a-f]{1,3}(?::|$))/i.test(host) || /^5f00(?::|$)/i.test(host)) {
+      return true;
+    }
+    const sixToFour = host.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/);
+    if (sixToFour) {
+      const hi = parseInt(sixToFour[1], 16);
+      const lo = parseInt(sixToFour[2], 16);
+      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
+    }
+    const mappedDotted = host.match(
+      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?|(?:0+:){5,6})(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
+    );
+    if (mappedDotted) {
+      return isPrivateOrReservedIpv4Octets(
+        Number(mappedDotted[1]),
+        Number(mappedDotted[2]),
+        Number(mappedDotted[3])
+      );
+    }
+    const mappedHex = host.match(
+      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?|(?:0+:){5,6})([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
+    );
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
+    }
+    const isatapHex = host.match(
+      /(?:::(?:0?200:)?|:(?:0+|0?200):)5efe:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
+    );
+    if (isatapHex) {
+      const hi = parseInt(isatapHex[1], 16);
+      const lo = parseInt(isatapHex[2], 16);
+      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
+    }
+  }
+  return false;
+}
+function isValidWidgetIconUrl(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  if (/[\s<>"'`\\\x00-\x1f\x7f]/.test(trimmed)) return false;
+  if (trimmed.startsWith("//")) return false;
+  if (trimmed.startsWith("/")) {
+    try {
+      const resolved = new URL(trimmed, "https://relative.tokki.local");
+      return resolved.origin === "https://relative.tokki.local";
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname) && !parsed.username && !parsed.password && !isBlockedPrivateOrInternalHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+function isValidWidgetBubbleSize(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 32) return false;
+  const match = trimmed.match(/^(\d+(?:\.\d+)?)(px|rem|em)?$/i);
+  if (!match) return false;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num)) return false;
+  const unit = (match[2] ?? "px").toLowerCase();
+  if (unit === "rem" || unit === "em") {
+    return num >= 1.5 && num <= 10;
+  }
+  return num >= 24 && num <= 160;
+}
+function toWellFormedUtf16(raw) {
+  const fn = raw.toWellFormed;
+  if (typeof fn === "function") {
+    return fn.call(raw);
+  }
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 55296 && code <= 56319) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 56320 && next <= 57343) {
+        out += raw.slice(i, i + 2);
+        i++;
+      } else {
+        out += "\uFFFD";
+      }
+    } else if (code >= 56320 && code <= 57343) {
+      out += "\uFFFD";
+    } else {
+      out += raw[i];
+    }
+  }
+  return out;
+}
+function sliceWellFormedUtf16(raw, maxUnits) {
+  const safeMax = Number.isFinite(maxUnits) ? Math.max(0, Math.floor(maxUnits)) : 0;
+  if (safeMax === 0 || !raw) return "";
+  const clean = toWellFormedUtf16(raw);
+  if (clean.length <= safeMax) return clean;
+  const sliced = clean.slice(0, safeMax);
+  const last = sliced.charCodeAt(sliced.length - 1);
+  if (last >= 55296 && last <= 56319) {
+    return sliced.slice(0, -1);
+  }
+  return sliced;
+}
+function redactSecrets(raw, maxChars = 300) {
+  const str = toWellFormedUtf16(typeof raw === "string" ? raw : String(raw ?? ""));
+  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]{10,}/g, "[REDACTED]").replace(/\bGOCSPX-[A-Za-z0-9_-]{8,}/g, "[REDACTED]").replace(/\b1\/\/[A-Za-z0-9._-]{10,}/g, "[REDACTED]").replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsbp_[A-Za-z0-9]{20,}\b/g, "[REDACTED]").replace(
+    /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    "[REDACTED]"
+  ).replace(
+    /(\b(?:x-api-key|apikey|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
+    "$1[REDACTED]"
+  ).replace(
+    /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
+    "$1[REDACTED]$2"
+  ).replace(
+    /([?&](?:key|api_key|apikey|access_token|refresh_token|client_secret|token|secret|password)=)[^&\s"']+/gi,
+    "$1[REDACTED]"
+  ).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ").trim();
+  return redacted.length > maxChars ? `${sliceWellFormedUtf16(redacted, maxChars)}...` : redacted;
+}
+
 // lib/queue/fallback-queue.ts
 function calculateFullJitterBackoff(attempt, baseMs = 500, maxMs = 3e4, retryAfterMs) {
   const safeBaseMs = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 500;
@@ -701806,12 +701962,18 @@ function is429OrQuotaError(err) {
     if (Number.isFinite(smtpCode) && [421, 450, 451, 452].includes(smtpCode)) {
       return true;
     }
-    const codeStr = String(anyErr.code ?? anyErr.statusCode ?? anyErr.error?.code ?? "").toUpperCase();
-    if (codeStr === "429" || codeStr === "RATE_LIMIT_EXCEEDED" || codeStr === "ALL_KEYS_RATE_LIMITED" || codeStr === "QUOTA_EXCEEDED" || codeStr === "RESOURCE_EXHAUSTED") {
+    const codeStr = String(
+      anyErr.code ?? anyErr.error_code ?? anyErr.statusCode ?? anyErr.error?.code ?? ""
+    ).toUpperCase();
+    if (codeStr === "429" || codeStr === "RATE_LIMIT_EXCEEDED" || codeStr === "OVER_REQUEST_RATE_LIMIT" || codeStr === "ALL_KEYS_RATE_LIMITED" || codeStr === "QUOTA_EXCEEDED" || codeStr === "RESOURCE_EXHAUSTED") {
       return true;
     }
     const candidates = [
       anyErr.message,
+      anyErr.msg,
+      anyErr.details,
+      anyErr.hint,
+      anyErr.statusText,
       typeof anyErr.error === "string" ? anyErr.error : anyErr.error?.message,
       anyErr.response?.data?.message,
       anyErr.response?.data?.error,
@@ -701824,6 +701986,26 @@ function is429OrQuotaError(err) {
     }
   }
   return false;
+}
+function attachPostgrestHttpMeta(error, status2, statusText) {
+  if (!error || typeof error !== "object") return error;
+  const rec = error;
+  if (rec.status === void 0 && typeof status2 === "number" && Number.isFinite(status2) && status2 >= 100) {
+    try {
+      rec.status = status2;
+      if (rec.statusText === void 0 && typeof statusText === "string" && statusText) {
+        rec.statusText = statusText;
+      }
+      return error;
+    } catch {
+      return Object.assign(
+        new Error(rec.message || statusText || `HTTP ${status2}`),
+        rec,
+        { status: status2, statusText }
+      );
+    }
+  }
+  return error;
 }
 function extractRetryAfterMs(err) {
   if (!err || typeof err !== "object") return void 0;
@@ -701952,7 +702134,7 @@ var FallbackQueue = class {
       nextRetryAt: now + delay,
       backoffMs: delay,
       status: "pending",
-      lastError: options.lastError,
+      lastError: options.lastError !== void 0 ? redactSecrets(options.lastError, 300) : void 0,
       idempotencyKey
     };
     this.jobs.set(job.id, job);
@@ -702022,7 +702204,10 @@ var FallbackQueue = class {
     const job = this.jobs.get(id);
     if (!job) return void 0;
     job.attempts += 1;
-    job.lastError = err instanceof Error ? err.message : String(err);
+    job.lastError = redactSecrets(
+      err instanceof Error ? err.message : String(err),
+      300
+    );
     if (job.attempts >= job.maxAttempts) {
       job.status = "failed";
     } else {
@@ -702188,162 +702373,6 @@ function getQueuedMessagesForThreads(threadIds) {
     }
   }
   return results;
-}
-
-// lib/url-guard.ts
-var import_net = __toESM(require("net"));
-function isPrivateOrReservedIpv4Octets(a, b, c = 0) {
-  return a === 0 || a === 10 || a === 127 || a === 100 && b >= 64 && b <= 127 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 0 && (c === 0 || c === 2) || a === 192 && b === 88 && c === 99 || a === 192 && b === 168 || a === 198 && (b === 18 || b === 19 || b === 51 && c === 100) || a === 203 && b === 0 && c === 113 || a >= 224;
-}
-function isBlockedPrivateOrInternalHost(rawHost, options) {
-  let host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "").replace(/\.+$/, "");
-  if (!host || host.includes("..")) return true;
-  if (!host.includes(".") && !host.includes(":")) return true;
-  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "instance-data" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me") || host === "localho.st" || host.endsWith(".localho.st") || host === "lacolhost.com" || host.endsWith(".lacolhost.com") || host === "rbndr.us" || host.endsWith(".rbndr.us") || host === "1u.ms" || host.endsWith(".1u.ms") || host.endsWith(".onion") || host.endsWith(".alt") || host.endsWith(".invalid") || host.endsWith(".in-addr.arpa") || host.endsWith(".ip6.arpa")) {
-    return true;
-  }
-  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(host)) {
-    if (!import_net.default.isIPv4(host)) return true;
-    const parts = host.split(".").map((x) => Number(x));
-    return isPrivateOrReservedIpv4Octets(parts[0], parts[1], parts[2]);
-  }
-  if (/^[0-9.]+$/.test(host)) {
-    if (!import_net.default.isIPv4(host)) return true;
-    const parts = host.split(".").map((x) => Number(x));
-    return isPrivateOrReservedIpv4Octets(parts[0], parts[1], parts[2]);
-  }
-  if (host.includes(":") || import_net.default.isIPv6(host)) {
-    if (options?.blockAllIpv6) return true;
-    try {
-      const canonical = new URL(`http://[${host}]/`).hostname.replace(/^\[|\]$/g, "").toLowerCase();
-      if (!canonical) return true;
-      host = canonical;
-    } catch {
-      return true;
-    }
-    if (host === "::" || host === "::1" || /^::0*[0-9a-f]{1,4}$/.test(host) || /^(?:0+:){7}[0-9a-f]{1,4}$/.test(host) || /^fe[89ab][0-9a-f]:/.test(host) || /^fe[cdef][0-9a-f]:/.test(host) || /^ff[0-9a-f]{2}:/.test(host) || host.startsWith("fc") || host.startsWith("fd") || /^0*64:ff9b:/i.test(host) || host.startsWith("100::") || host.startsWith("2001::") || /^2001:0+:/i.test(host) || /^2001:0*1[0-9a-f]:/i.test(host) || /^2001:0*2:/i.test(host) || /^2001:0*2[0-9a-f]:/i.test(host) || /^2001:0*db8(?::|$)/i.test(host) || /^3fff:(?::|0*[0-9a-f]{1,3}(?::|$))/i.test(host) || /^5f00(?::|$)/i.test(host)) {
-      return true;
-    }
-    const sixToFour = host.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/);
-    if (sixToFour) {
-      const hi = parseInt(sixToFour[1], 16);
-      const lo = parseInt(sixToFour[2], 16);
-      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
-    }
-    const mappedDotted = host.match(
-      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?|(?:0+:){5,6})(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
-    );
-    if (mappedDotted) {
-      return isPrivateOrReservedIpv4Octets(
-        Number(mappedDotted[1]),
-        Number(mappedDotted[2]),
-        Number(mappedDotted[3])
-      );
-    }
-    const mappedHex = host.match(
-      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?|(?:0+:){5,6})([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
-    );
-    if (mappedHex) {
-      const hi = parseInt(mappedHex[1], 16);
-      const lo = parseInt(mappedHex[2], 16);
-      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
-    }
-    const isatapHex = host.match(
-      /(?:::(?:0?200:)?|:(?:0+|0?200):)5efe:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
-    );
-    if (isatapHex) {
-      const hi = parseInt(isatapHex[1], 16);
-      const lo = parseInt(isatapHex[2], 16);
-      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
-    }
-  }
-  return false;
-}
-function isValidWidgetIconUrl(raw) {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048) return false;
-  if (/[\s<>"'`\\\x00-\x1f\x7f]/.test(trimmed)) return false;
-  if (trimmed.startsWith("//")) return false;
-  if (trimmed.startsWith("/")) {
-    try {
-      const resolved = new URL(trimmed, "https://relative.tokki.local");
-      return resolved.origin === "https://relative.tokki.local";
-    } catch {
-      return false;
-    }
-  }
-  try {
-    const parsed = new URL(trimmed);
-    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname) && !parsed.username && !parsed.password && !isBlockedPrivateOrInternalHost(parsed.hostname);
-  } catch {
-    return false;
-  }
-}
-function isValidWidgetBubbleSize(raw) {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 32) return false;
-  const match = trimmed.match(/^(\d+(?:\.\d+)?)(px|rem|em)?$/i);
-  if (!match) return false;
-  const num = Number(match[1]);
-  if (!Number.isFinite(num)) return false;
-  const unit = (match[2] ?? "px").toLowerCase();
-  if (unit === "rem" || unit === "em") {
-    return num >= 1.5 && num <= 10;
-  }
-  return num >= 24 && num <= 160;
-}
-function toWellFormedUtf16(raw) {
-  const fn = raw.toWellFormed;
-  if (typeof fn === "function") {
-    return fn.call(raw);
-  }
-  let out = "";
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i);
-    if (code >= 55296 && code <= 56319) {
-      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
-      if (next >= 56320 && next <= 57343) {
-        out += raw.slice(i, i + 2);
-        i++;
-      } else {
-        out += "\uFFFD";
-      }
-    } else if (code >= 56320 && code <= 57343) {
-      out += "\uFFFD";
-    } else {
-      out += raw[i];
-    }
-  }
-  return out;
-}
-function sliceWellFormedUtf16(raw, maxUnits) {
-  const safeMax = Number.isFinite(maxUnits) ? Math.max(0, Math.floor(maxUnits)) : 0;
-  if (safeMax === 0 || !raw) return "";
-  const clean = toWellFormedUtf16(raw);
-  if (clean.length <= safeMax) return clean;
-  const sliced = clean.slice(0, safeMax);
-  const last = sliced.charCodeAt(sliced.length - 1);
-  if (last >= 55296 && last <= 56319) {
-    return sliced.slice(0, -1);
-  }
-  return sliced;
-}
-function redactSecrets(raw, maxChars = 300) {
-  const str = toWellFormedUtf16(typeof raw === "string" ? raw : String(raw ?? ""));
-  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]{10,}/g, "[REDACTED]").replace(/\bGOCSPX-[A-Za-z0-9_-]{8,}/g, "[REDACTED]").replace(/\b1\/\/[A-Za-z0-9._-]{10,}/g, "[REDACTED]").replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsbp_[A-Za-z0-9]{20,}\b/g, "[REDACTED]").replace(
-    /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
-    "[REDACTED]"
-  ).replace(
-    /(\b(?:x-api-key|apikey|access-token)\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
-    "$1[REDACTED]"
-  ).replace(
-    /(\b(?:https?|smtps?|postgres(?:ql)?|rediss?):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi,
-    "$1[REDACTED]$2"
-  ).replace(
-    /([?&](?:key|api_key|apikey|access_token|refresh_token|client_secret|token|secret|password)=)[^&\s"']+/gi,
-    "$1[REDACTED]"
-  ).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ").trim();
-  return redacted.length > maxChars ? `${sliceWellFormedUtf16(redacted, maxChars)}...` : redacted;
 }
 
 // src/endpoints/v1/youtube/yt-client.ts
@@ -713928,6 +713957,7 @@ var RotatingLLMProvider = class {
   constructor(keyStore, keyConfigMap, options) {
     this.name = "openrouter-rotating";
     this.syncPromise = null;
+    this.handshakeGuard = /* @__PURE__ */ new WeakSet();
     this.keyStore = keyStore;
     this.keyConfigMap = keyConfigMap;
     this.defaultModel = options?.defaultModel ?? "openai/gpt-4o-mini";
@@ -714013,6 +714043,19 @@ var RotatingLLMProvider = class {
         "UPSTREAM_CLIENT_ERROR"
       );
     }
+    handshake.cleanupAttempt = async () => {
+      if (this.handshakeGuard.has(handshake)) return;
+      this.handshakeGuard.add(handshake);
+      void handshake.response.body?.cancel?.().catch(() => {
+      });
+      await this.safeRelease(
+        handshake.keyId,
+        handshake.leaseToken,
+        499,
+        0,
+        "Client disconnected"
+      );
+    };
     return handshake;
   }
   /**
@@ -714021,6 +714064,7 @@ var RotatingLLMProvider = class {
    * Guarantees that the concurrency lease is released in the finally block.
    */
   async *streamFromHandshake(handshake, clientSignal) {
+    this.handshakeGuard.add(handshake);
     const { response, keyId, leaseToken } = handshake;
     if (!response.body) {
       await this.safeRelease(keyId, leaseToken, 500, 2e3, "Empty response body");
@@ -714887,7 +714931,7 @@ var UpstashRedisKeyStore = class {
       errMsg = errorMessage ?? "";
     }
     const clearPendingGraduationOnError = () => {
-      if (statusCode === 429 || statusCode === 402 || statusCode === 401 || statusCode === 403 || statusCode >= 500 || statusCode === 408) {
+      if (statusCode === 429 || statusCode === 402 || statusCode === 401 || statusCode === 403 || statusCode >= 500 || statusCode === 408 || statusCode === 0 && cooldown > 0) {
         this.pendingCanaryGraduations.delete(keyId);
       }
     };
@@ -715086,6 +715130,8 @@ var UpstashRedisKeyStore = class {
       const activeLeases = this.memoryFallback.getActiveLeasesSnapshot();
       const pipeline = [];
       const brokenAccounts = /* @__PURE__ */ new Set();
+      const cooldownStatesToEval = [];
+      const warmupStatesToEval = [];
       for (const st of states) {
         if (this.pendingPermanentExhaustions.has(st.id)) {
           continue;
@@ -715106,24 +715152,11 @@ var UpstashRedisKeyStore = class {
             pipeline.push(["SET", `openrouter:account:${st.accountId}:broken`, "1", "EX", "86400"]);
           }
         } else if ((st.status === "RATE_LIMITED" || st.status === "TRANSIENT_BACKOFF") && Number.isFinite(st.cooldownUntil) && st.cooldownUntil > now) {
-          pipeline.push([
-            "HSET",
-            `openrouter:key:${st.id}`,
-            "state",
-            st.status,
-            "cooldown_until",
-            String(Math.floor(st.cooldownUntil)),
-            "consecutive_429s",
-            String(Math.max(0, Math.floor(st.consecutive429s || 0))),
-            "consecutive_failures",
-            String(Math.max(0, Math.floor(st.consecutiveFailures || 0)))
-          ]);
-        } else if (st.status === "WARMUP") {
-          const warmupFields = ["state", "WARMUP"];
-          if (st.canaryToken) {
-            warmupFields.push("canary_token", st.canaryToken);
+          if (!this.pendingCooldownReconciliations.has(st.id)) {
+            cooldownStatesToEval.push(st);
           }
-          pipeline.push(["HSET", `openrouter:key:${st.id}`, ...warmupFields]);
+        } else if (st.status === "WARMUP") {
+          warmupStatesToEval.push(st);
         } else if (st.status === "ACTIVE" && ((st.consecutiveFailures || 0) > 0 || (st.consecutive429s || 0) > 0)) {
           pipeline.push([
             "HSET",
@@ -715148,6 +715181,35 @@ var UpstashRedisKeyStore = class {
       }
       if (pipeline.length > 0) {
         await this.execPipeline(pipeline);
+      }
+      for (const st of cooldownStatesToEval) {
+        const remainMs = Math.max(1e3, Math.floor(st.cooldownUntil - Date.now()));
+        const syncStatus = st.status === "RATE_LIMITED" ? 429 : st.lastStatusCode ?? 503;
+        const minConsecCount = st.status === "TRANSIENT_BACKOFF" ? Math.max(3, Math.floor(st.consecutiveFailures || 3)) : Math.max(1, Math.floor(st.consecutive429s || 1));
+        await this.evalLua(
+          RELEASE_KEY_LUA,
+          [`openrouter:key:${st.id}`],
+          [
+            `reconcile:${st.id}:${now}`,
+            syncStatus,
+            remainMs,
+            sliceWellFormedUtf16(st.lastErrorMessage ?? "Reconciled L1 state", 200),
+            "0",
+            String(minConsecCount)
+          ]
+        );
+      }
+      for (const st of warmupStatesToEval) {
+        const warmupLua = `
+local cur = redis.call('HGET', KEYS[1], 'state') or 'ACTIVE'
+if cur ~= 'EXHAUSTED' and cur ~= 'DISABLED' then
+  redis.call('HSET', KEYS[1], 'state', 'WARMUP')
+  if ARGV[1] ~= '' then
+    redis.call('HSET', KEYS[1], 'canary_token', ARGV[1])
+  end
+end
+return 'OK'`;
+        await this.evalLua(warmupLua, [`openrouter:key:${st.id}`], [st.canaryToken ?? ""]);
       }
       this.needsL1Reconcile = false;
     })().finally(() => {
@@ -716038,7 +716100,8 @@ async function createThread(widgetId) {
   if (!wid) return null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { data, error } = await supabaseUntyped.from("chat_thread").insert({ widget_id: wid }).select("id").single();
+      const { data, error: rawError, status: status2, statusText } = await supabaseUntyped.from("chat_thread").insert({ widget_id: wid }).select("id").single();
+      const error = attachPostgrestHttpMeta(rawError, status2, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();
@@ -716073,7 +716136,8 @@ async function getThread(threadId, widgetId) {
   }
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { data, error } = await supabaseUntyped.from("chat_thread").select("*").eq("id", tid).eq("widget_id", wid).eq("is_deleted", false).maybeSingle();
+      const { data, error: rawError, status: status2, statusText } = await supabaseUntyped.from("chat_thread").select("*").eq("id", tid).eq("widget_id", wid).eq("is_deleted", false).maybeSingle();
+      const error = attachPostgrestHttpMeta(rawError, status2, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();
@@ -716107,7 +716171,8 @@ async function listMessages(threadId, limit = 50) {
   let rows = [];
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { data, error } = await supabaseUntyped.from("chat_message").select("*").eq("thread_id", tid).order("created_at", { ascending: false }).order("id", { ascending: false }).limit(safeLimit);
+      const { data, error: rawError, status: status2, statusText } = await supabaseUntyped.from("chat_message").select("*").eq("thread_id", tid).order("created_at", { ascending: false }).order("id", { ascending: false }).limit(safeLimit);
+      const error = attachPostgrestHttpMeta(rawError, status2, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();
@@ -716165,7 +716230,8 @@ async function appendMessage(threadId, role, content, options) {
   try {
     const execRes = await executeWithFallback(
       async () => {
-        const { error } = await supabaseUntyped.from("chat_message").insert({ thread_id: tid, role, content: safeContent });
+        const { error: rawError, status: status2, statusText } = await supabaseUntyped.from("chat_message").insert({ thread_id: tid, role, content: safeContent });
+        const error = attachPostgrestHttpMeta(rawError, status2, statusText);
         if (error) {
           throw error;
         }
@@ -716235,7 +716301,11 @@ function isTransientDbReplayError(err) {
       return true;
     }
   }
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const msg = [
+    err instanceof Error ? err.message : String(err),
+    typeof err === "object" && err !== null ? err.details : "",
+    typeof err === "object" && err !== null ? err.statusText : ""
+  ].filter(Boolean).join(" ").toLowerCase();
   return msg.includes("timed out") || msg.includes("timeout") || msg.includes("fetch failed") || msg.includes("econnreset") || msg.includes("etimedout") || msg.includes("bad gateway") || msg.includes("service unavailable") || msg.includes("gateway timeout");
 }
 var defaultDbInsert = async (payload) => {
@@ -716248,7 +716318,8 @@ var defaultDbInsert = async (payload) => {
     if (payload.createdAt) {
       insertData.created_at = payload.createdAt;
     }
-    const { error } = await supabaseUntyped.from("chat_message").insert(insertData);
+    const { error: rawError, status: status2, statusText } = await supabaseUntyped.from("chat_message").insert(insertData);
+    const error = attachPostgrestHttpMeta(rawError, status2, statusText);
     if (error) {
       if (isTransientDbReplayError(error)) {
         throw error;
@@ -716289,7 +716360,8 @@ async function listWidgets(limit = 1e3) {
   const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 2e3) : 1e3;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { data, error } = await supabaseUntyped.from("chat_thread").select("widget_id, updated_at").eq("is_deleted", false).order("updated_at", { ascending: false }).limit(safeLimit);
+      const { data, error: rawError, status: status2, statusText } = await supabaseUntyped.from("chat_thread").select("widget_id, updated_at").eq("is_deleted", false).order("updated_at", { ascending: false }).limit(safeLimit);
+      const error = attachPostgrestHttpMeta(rawError, status2, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();
@@ -716344,7 +716416,7 @@ async function listThreads(widgetId, limit = 100) {
     for (let attempt = 0; attempt < 2; attempt++) {
       const res = await supabaseUntyped.from("chat_thread").select("*").eq("widget_id", wid).eq("is_deleted", false).order("updated_at", { ascending: false }).limit(safeLimit);
       threads = res.data;
-      error = res.error;
+      error = attachPostgrestHttpMeta(res.error, res.status, res.statusText);
       if (!error || attempt > 0 || !is429OrQuotaError(error)) break;
       await jitterSleep429();
     }
@@ -716363,7 +716435,7 @@ async function listThreads(widgetId, limit = 100) {
     for (let attempt = 0; attempt < 2; attempt++) {
       const res = await supabaseUntyped.from("chat_message").select("thread_id, role, content, created_at").in("thread_id", ids).order("created_at", { ascending: false }).limit(5e3);
       msgs = res.data;
-      msgErr = res.error;
+      msgErr = attachPostgrestHttpMeta(res.error, res.status, res.statusText);
       if (!msgErr || attempt > 0 || !is429OrQuotaError(msgErr)) break;
       await jitterSleep429();
     }
@@ -716426,7 +716498,8 @@ async function renameThread(threadId, widgetId, title) {
   const normalized = cleanTitle.length > 0 ? sliceWellFormedUtf16(cleanTitle, 200) : null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { error } = await supabaseUntyped.from("chat_thread").update({ title: normalized }).eq("id", tid).eq("widget_id", wid).eq("is_deleted", false);
+      const { error: rawError, status: status2, statusText } = await supabaseUntyped.from("chat_thread").update({ title: normalized }).eq("id", tid).eq("widget_id", wid).eq("is_deleted", false);
+      const error = attachPostgrestHttpMeta(rawError, status2, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();
@@ -716471,7 +716544,8 @@ async function updateThreadPrompt(threadId, widgetId, patch) {
   if (Object.keys(update).length === 0) return true;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { error } = await supabaseUntyped.from("chat_thread").update(update).eq("id", tid).eq("widget_id", wid).eq("is_deleted", false);
+      const { error: rawError, status: status2, statusText } = await supabaseUntyped.from("chat_thread").update(update).eq("id", tid).eq("widget_id", wid).eq("is_deleted", false);
+      const error = attachPostgrestHttpMeta(rawError, status2, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();
@@ -716613,7 +716687,8 @@ async function getWidget(id) {
   const fetchPromise = (async () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const { data, error } = await supabaseUntyped.from(TABLE).select("*").eq("id", trimmed).eq("is_deleted", false).maybeSingle();
+        const { data, error: rawError, status: status2, statusText } = await supabaseUntyped.from(TABLE).select("*").eq("id", trimmed).eq("is_deleted", false).maybeSingle();
+        const error = attachPostgrestHttpMeta(rawError, status2, statusText);
         if (error) {
           if (attempt === 0 && is429OrQuotaError(error)) {
             await new Promise(
@@ -716678,7 +716753,8 @@ async function getWidget(id) {
 async function listWidgetsRegistered() {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { data, error } = await supabaseUntyped.from(TABLE).select("*").eq("is_deleted", false).order("updated_at", { ascending: false }).limit(500);
+      const { data, error: rawError, status: status2, statusText } = await supabaseUntyped.from(TABLE).select("*").eq("is_deleted", false).order("updated_at", { ascending: false }).limit(500);
+      const error = attachPostgrestHttpMeta(rawError, status2, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await new Promise(
@@ -716813,7 +716889,8 @@ async function upsertWidget(input) {
   }
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { data, error } = await supabaseUntyped.from(TABLE).upsert(patch, { onConflict: "id" }).select("*").single();
+      const { data, error: rawError, status: status2, statusText } = await supabaseUntyped.from(TABLE).upsert(patch, { onConflict: "id" }).select("*").single();
+      const error = attachPostgrestHttpMeta(rawError, status2, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await new Promise(
@@ -716850,7 +716927,8 @@ async function deleteWidget(id) {
   }
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { error } = await supabaseUntyped.from(TABLE).update({ is_deleted: true }).eq("id", trimmed);
+      const { error: rawError, status: status2, statusText } = await supabaseUntyped.from(TABLE).update({ is_deleted: true }).eq("id", trimmed);
+      const error = attachPostgrestHttpMeta(rawError, status2, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await new Promise(
@@ -717687,7 +717765,8 @@ var v2WidgetEndpoints = async (app) => {
         if (abortController.signal.aborted) {
           detachRequestAbort();
           if (handshakeResult) {
-            handshakeResult.cleanupAttempt?.();
+            await Promise.resolve(handshakeResult.cleanupAttempt?.()).catch(() => {
+            });
             void handshakeResult.response?.body?.cancel?.().catch(() => {
             });
           }
@@ -717773,7 +717852,8 @@ var v2WidgetEndpoints = async (app) => {
         } catch (setupErr) {
           detachRequestAbort();
           if (!streamEntered && handshakeResult) {
-            handshakeResult.cleanupAttempt?.();
+            await Promise.resolve(handshakeResult.cleanupAttempt?.()).catch(() => {
+            });
             void handshakeResult.response?.body?.cancel?.().catch(() => {
             });
             try {
@@ -718008,7 +718088,7 @@ var v2WidgetEndpoints = async (app) => {
           for (let attempt = 0; attempt < 2; attempt++) {
             const res = await supabaseClient.from("_migration_history").select("name");
             appliedRows = res.data;
-            histErr = res.error;
+            histErr = attachPostgrestHttpMeta(res.error, res.status, res.statusText);
             if (!histErr || attempt > 0 || !is429OrQuotaError(histErr)) break;
             await sleep5(40 + Math.floor(Math.random() * 80));
           }

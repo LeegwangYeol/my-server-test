@@ -591,4 +591,130 @@ describe("Sequential 28 Endpoints Full Verification Suite", () => {
       expect(await store.getActiveLeaseCount("k1")).toBe(0);
     });
   });
+
+  // ==========================================
+  // Section 7: 2026-12-05 Daily Diagnostics Regressions
+  // ==========================================
+  describe("Category 7: 2026-12-05 Daily Diagnostics Auto-Remediation Guards", () => {
+    it("preserves PostgREST outer HTTP 429/502 status on empty-body gateway errors for zero-loss DB queueing & replay", async () => {
+      const { appendMessage, processDbQueue }: any = await import(
+        "../lib/chat-store?real-20261205" as any
+      );
+      const {
+        dbFallbackQueue,
+        FallbackQueue,
+        is429OrQuotaError,
+      } = await import("../lib/queue/fallback-queue");
+
+      expect(is429OrQuotaError({ error_code: "over_request_rate_limit" })).toBe(true);
+      expect(is429OrQuotaError({ details: "Upstream 429 rate limit" })).toBe(true);
+
+      // Verify FallbackQueue scrubs credentials/tokens in job.lastError
+      const q = new FallbackQueue("secret-scrub-check", 10);
+      const j = q.enqueue(
+        { ok: true },
+        {
+          initialDelayMs: 0,
+          lastError:
+            "SMTP smtps://user:MySmtpSecretPass@smtp.naver.com failed pb=o.SecretPushbulletToken123456",
+        },
+      );
+      expect(j.lastError).not.toContain("MySmtpSecretPass");
+      expect(j.lastError).not.toContain("o.SecretPushbulletToken123456");
+      expect(j.lastError).toContain("[REDACTED]");
+
+      q.markFailed(
+        j.id,
+        new Error("Auth Bearer sk-liveSecretOpenRouterKey1234567890 supa=sb_secret_abcdef1234567890abcdef"),
+      );
+      expect(q.get(j.id)?.lastError).not.toContain("sk-liveSecretOpenRouterKey1234567890");
+      expect(q.get(j.id)?.lastError).not.toContain("sb_secret_abcdef1234567890abcdef");
+      expect(q.get(j.id)?.lastError).toContain("[REDACTED]");
+
+      // Verify real postgrest-js empty-body 429 enqueues to dbFallbackQueue & empty-body 502 retains job on replay
+      const origFetch = globalThis.fetch;
+      const prevUrl = process.env.SUPABASE_URL;
+      const prevKey = process.env.SUPABASE_SERVICE_KEY;
+      try {
+        process.env.SUPABASE_URL = "https://mock-postgrest-429.local";
+        process.env.SUPABASE_SERVICE_KEY = "mock-service-key-20261205";
+        dbFallbackQueue.clear();
+
+        let mode: "empty_429" | "html_502" | "ok" = "empty_429";
+        let persistedCount = 0;
+        globalThis.fetch = (async (input: any) => {
+          const u = new URL(typeof input === "string" ? input : input.url);
+          if (u.hostname === "mock-postgrest-429.local") {
+            if (mode === "empty_429") {
+              return new Response("", { status: 429 });
+            }
+            if (mode === "html_502") {
+              return new Response("<html><body><h1>502</h1></body></html>", {
+                status: 502,
+                headers: { "content-type": "text/html" },
+              });
+            }
+            persistedCount++;
+            return new Response("[]", {
+              status: 201,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return origFetch(input);
+        }) as any;
+
+        const saved = await appendMessage(
+          "thread-empty-429-test",
+          "user",
+          "빈 바디 429 메시지 보존 검증",
+          { maxRetries: 1 },
+        );
+        expect(saved).toBe(true);
+        expect(dbFallbackQueue.size).toBe(1);
+
+        const queuedId = dbFallbackQueue.getAllJobs()[0]!.id;
+        (dbFallbackQueue.get(queuedId) as any).nextRetryAt = 0;
+
+        // Upstream gateway returns HTML 502 without "bad gateway" text -> must NOT discard job
+        mode = "html_502";
+        const drain502 = await processDbQueue(undefined, 5);
+        expect(drain502.failed).toBe(1);
+        expect(drain502.succeeded).toBe(0);
+        expect(dbFallbackQueue.size).toBe(1);
+
+        // Upstream recovers -> replays cleanly with zero message loss
+        mode = "ok";
+        (dbFallbackQueue.get(queuedId) as any).nextRetryAt = 0;
+        const drainOk = await processDbQueue(undefined, 5);
+        expect(drainOk.succeeded).toBe(1);
+        expect(persistedCount).toBe(1);
+        expect(dbFallbackQueue.size).toBe(0);
+      } finally {
+        dbFallbackQueue.clear();
+        globalThis.fetch = origFetch;
+        if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+        else process.env.SUPABASE_URL = prevUrl;
+        if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_KEY;
+        else process.env.SUPABASE_SERVICE_KEY = prevKey;
+      }
+    });
+
+    it("resolves scripts/send-mail.ts cleanly under native Node ESM without ERR_MODULE_NOT_FOUND", async () => {
+      const { spawnSync } = await import("node:child_process");
+      const proc = spawnSync(
+        "node",
+        ["--no-warnings", "scripts/send-mail.ts"],
+        {
+          cwd: process.cwd(),
+          env: { PATH: process.env.PATH ?? "" },
+          encoding: "utf8",
+          timeout: 8000,
+        },
+      );
+      expect(proc.stderr).not.toContain("ERR_MODULE_NOT_FOUND");
+      const parsed = JSON.parse(proc.stdout.trim());
+      expect(parsed.success).toBe(false);
+      expect(parsed.error).toContain("네이버 SMTP 미설정");
+    });
+  });
 });

@@ -21,7 +21,7 @@
  * never throws — the widget app must still boot when mail isn't configured.
  */
 import nodemailer, { type Transporter } from "nodemailer";
-import { redactSecrets } from "../url-guard";
+import { redactSecrets } from "../url-guard.ts";
 
 const SMTP_HOST = "smtp.naver.com";
 const SMTP_PORT = 465; // implicit TLS
@@ -115,7 +115,7 @@ import {
   executeWithFallback,
   mailFallbackQueue,
   type FallbackJob,
-} from "../queue/fallback-queue";
+} from "../queue/fallback-queue.ts";
 
 // INFO : nodemailer reports Naver's refusals as bare SMTP codes; this maps the common
 //   ones to the account-side setting that fixes them and keeps the original text.

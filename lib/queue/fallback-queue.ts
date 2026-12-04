@@ -17,6 +17,8 @@
  *      - Automatically enqueues payload if retries are exhausted, guaranteeing zero message loss.
  */
 
+import { redactSecrets } from "../url-guard.ts";
+
 export interface FallbackJob<T = any> {
   id: string;
   type: string;
@@ -122,10 +124,13 @@ export function is429OrQuotaError(err: unknown): boolean {
       return true;
     }
 
-    const codeStr = String(anyErr.code ?? anyErr.statusCode ?? anyErr.error?.code ?? "").toUpperCase();
+    const codeStr = String(
+      anyErr.code ?? anyErr.error_code ?? anyErr.statusCode ?? anyErr.error?.code ?? "",
+    ).toUpperCase();
     if (
       codeStr === "429" ||
       codeStr === "RATE_LIMIT_EXCEEDED" ||
+      codeStr === "OVER_REQUEST_RATE_LIMIT" ||
       codeStr === "ALL_KEYS_RATE_LIMITED" ||
       codeStr === "QUOTA_EXCEEDED" ||
       codeStr === "RESOURCE_EXHAUSTED"
@@ -133,9 +138,13 @@ export function is429OrQuotaError(err: unknown): boolean {
       return true;
     }
 
-    // Message substring inspection across all possible error fields
+    // Message substring inspection across all possible error fields (including PostgREST details/hint/statusText)
     const candidates = [
       anyErr.message,
+      anyErr.msg,
+      anyErr.details,
+      anyErr.hint,
+      anyErr.statusText,
       typeof anyErr.error === "string" ? anyErr.error : anyErr.error?.message,
       anyErr.response?.data?.message,
       anyErr.response?.data?.error,
@@ -160,6 +169,45 @@ export function is429OrQuotaError(err: unknown): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Preserves HTTP status and statusText from Supabase PostgREST response envelopes
+ * (`{ data, error, status, statusText }`) onto `error`, since `@supabase/postgrest-js`
+ * omits `status` on `error` when upstream gateways return empty-body or non-JSON 429/5xx responses.
+ */
+export function attachPostgrestHttpMeta<T>(
+  error: T,
+  status?: number,
+  statusText?: string,
+): T {
+  if (!error || typeof error !== "object") return error;
+  const rec = error as Record<string, any>;
+  if (
+    rec.status === undefined &&
+    typeof status === "number" &&
+    Number.isFinite(status) &&
+    status >= 100
+  ) {
+    try {
+      rec.status = status;
+      if (
+        rec.statusText === undefined &&
+        typeof statusText === "string" &&
+        statusText
+      ) {
+        rec.statusText = statusText;
+      }
+      return error;
+    } catch {
+      return Object.assign(
+        new Error(rec.message || statusText || `HTTP ${status}`),
+        rec,
+        { status, statusText },
+      ) as unknown as T;
+    }
+  }
+  return error;
 }
 
 /**
@@ -349,7 +397,10 @@ export class FallbackQueue<T = any> {
       nextRetryAt: now + delay,
       backoffMs: delay,
       status: "pending",
-      lastError: options.lastError,
+      lastError:
+        options.lastError !== undefined
+          ? redactSecrets(options.lastError, 300)
+          : undefined,
       idempotencyKey,
     };
 
@@ -434,7 +485,10 @@ export class FallbackQueue<T = any> {
     if (!job) return undefined;
 
     job.attempts += 1;
-    job.lastError = err instanceof Error ? err.message : String(err);
+    job.lastError = redactSecrets(
+      err instanceof Error ? err.message : String(err),
+      300,
+    );
 
     if (job.attempts >= job.maxAttempts) {
       job.status = "failed";

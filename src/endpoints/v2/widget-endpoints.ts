@@ -28,7 +28,11 @@ import {
   sliceWellFormedUtf16,
   toWellFormedUtf16,
 } from "../../../lib/url-guard";
-import { dbFallbackQueue, is429OrQuotaError } from "../../../lib/queue/fallback-queue";
+import {
+  attachPostgrestHttpMeta,
+  dbFallbackQueue,
+  is429OrQuotaError,
+} from "../../../lib/queue/fallback-queue";
 
 const RAW_OBJECT_FIELD_SPANS = Symbol.for("tokki.rawObjectFieldSpans");
 const IS_FORM_URLENCODED_BODY = Symbol.for("tokki.isFormUrlencodedBody");
@@ -1100,7 +1104,7 @@ export const v2WidgetEndpoints = async (app: any) => {
         if (abortController.signal.aborted) {
           detachRequestAbort();
           if (handshakeResult) {
-            handshakeResult.cleanupAttempt?.();
+            await Promise.resolve(handshakeResult.cleanupAttempt?.()).catch(() => {});
             void handshakeResult.response?.body?.cancel?.().catch(() => {});
           }
           set.status = 499;
@@ -1196,7 +1200,7 @@ export const v2WidgetEndpoints = async (app: any) => {
         } catch (setupErr) {
           detachRequestAbort();
           if (!streamEntered && handshakeResult) {
-            handshakeResult.cleanupAttempt?.();
+            await Promise.resolve(handshakeResult.cleanupAttempt?.()).catch(() => {});
             void handshakeResult.response?.body?.cancel?.().catch(() => {});
             try {
               const iter = (provider as any).streamFromHandshake?.(
@@ -1541,7 +1545,7 @@ export const v2WidgetEndpoints = async (app: any) => {
               .from("_migration_history")
               .select("name");
             appliedRows = res.data;
-            histErr = res.error;
+            histErr = attachPostgrestHttpMeta(res.error, res.status, res.statusText);
             if (!histErr || attempt > 0 || !is429OrQuotaError(histErr)) break;
             await sleep(40 + Math.floor(Math.random() * 80));
           }

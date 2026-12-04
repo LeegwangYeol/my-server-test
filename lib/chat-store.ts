@@ -69,11 +69,12 @@ export async function createThread(widgetId: string): Promise<string | null> {
   if (!wid) return null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { data, error } = await supabaseUntyped
+      const { data, error: rawError, status, statusText } = await supabaseUntyped
         .from("chat_thread")
         .insert({ widget_id: wid })
         .select("id")
         .single();
+      const error = attachPostgrestHttpMeta(rawError, status, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();
@@ -119,13 +120,14 @@ export async function getThread(
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { data, error } = await supabaseUntyped
+      const { data, error: rawError, status, statusText } = await supabaseUntyped
         .from("chat_thread")
         .select("*")
         .eq("id", tid)
         .eq("widget_id", wid)
         .eq("is_deleted", false)
         .maybeSingle();
+      const error = attachPostgrestHttpMeta(rawError, status, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();
@@ -171,11 +173,12 @@ export async function deleteThread(
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { error } = await supabaseUntyped
+      const { error: rawError, status, statusText } = await supabaseUntyped
         .from("chat_thread")
         .update({ is_deleted: true })
         .eq("id", tid)
         .eq("widget_id", wid);
+      const error = attachPostgrestHttpMeta(rawError, status, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();
@@ -212,10 +215,11 @@ export async function rollbackThread(threadId: string): Promise<boolean> {
   if (!tid) return false;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { error } = await supabaseUntyped
+      const { error: rawError, status, statusText } = await supabaseUntyped
         .from("chat_thread")
         .update({ is_deleted: true })
         .eq("id", tid);
+      const error = attachPostgrestHttpMeta(rawError, status, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();
@@ -244,6 +248,7 @@ export async function rollbackThread(threadId: string): Promise<boolean> {
 }
 
 import {
+  attachPostgrestHttpMeta,
   executeWithFallback,
   dbFallbackQueue,
   is429OrQuotaError,
@@ -270,13 +275,14 @@ export async function listMessages(
     try {
       // Query newest `safeLimit` rows first (DESC) so threads > 50 turns never
       // drop recent messages, then reverse into chronological ascending order.
-      const { data, error } = await supabaseUntyped
+      const { data, error: rawError, status, statusText } = await supabaseUntyped
         .from("chat_message")
         .select("*")
         .eq("thread_id", tid)
         .order("created_at", { ascending: false })
         .order("id", { ascending: false })
         .limit(safeLimit);
+      const error = attachPostgrestHttpMeta(rawError, status, statusText);
 
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
@@ -355,9 +361,10 @@ export async function appendMessage(
   try {
     const execRes = await executeWithFallback(
       async () => {
-        const { error } = await supabaseUntyped
+        const { error: rawError, status, statusText } = await supabaseUntyped
           .from("chat_message")
           .insert({ thread_id: tid, role, content: safeContent });
+        const error = attachPostgrestHttpMeta(rawError, status, statusText);
         if (error) {
           throw error;
         }
@@ -444,7 +451,14 @@ function isTransientDbReplayError(err: unknown): boolean {
       return true;
     }
   }
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const msg = [
+    err instanceof Error ? err.message : String(err),
+    typeof err === "object" && err !== null ? (err as any).details : "",
+    typeof err === "object" && err !== null ? (err as any).statusText : "",
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
   return (
     msg.includes("timed out") ||
     msg.includes("timeout") ||
@@ -472,9 +486,10 @@ const defaultDbInsert = async (payload: {
     if (payload.createdAt) {
       insertData.created_at = payload.createdAt;
     }
-    const { error } = await supabaseUntyped
+    const { error: rawError, status, statusText } = await supabaseUntyped
       .from("chat_message")
       .insert(insertData);
+    const error = attachPostgrestHttpMeta(rawError, status, statusText);
 
     if (error) {
       if (isTransientDbReplayError(error)) {
@@ -554,12 +569,13 @@ export async function listWidgets(limit = 1000): Promise<WidgetSummary[]> {
       : 1000;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { data, error } = await supabaseUntyped
+      const { data, error: rawError, status, statusText } = await supabaseUntyped
         .from("chat_thread")
         .select("widget_id, updated_at")
         .eq("is_deleted", false)
         .order("updated_at", { ascending: false })
         .limit(safeLimit);
+      const error = attachPostgrestHttpMeta(rawError, status, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();
@@ -653,7 +669,7 @@ export async function listThreads(
         .order("updated_at", { ascending: false })
         .limit(safeLimit);
       threads = res.data;
-      error = res.error;
+      error = attachPostgrestHttpMeta(res.error, res.status, res.statusText);
       if (!error || attempt > 0 || !is429OrQuotaError(error)) break;
       await jitterSleep429();
     }
@@ -679,7 +695,7 @@ export async function listThreads(
         .order("created_at", { ascending: false })
         .limit(5000);
       msgs = res.data;
-      msgErr = res.error;
+      msgErr = attachPostgrestHttpMeta(res.error, res.status, res.statusText);
       if (!msgErr || attempt > 0 || !is429OrQuotaError(msgErr)) break;
       await jitterSleep429();
     }
@@ -768,12 +784,13 @@ export async function renameThread(
     cleanTitle.length > 0 ? sliceWellFormedUtf16(cleanTitle, 200) : null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { error } = await supabaseUntyped
+      const { error: rawError, status, statusText } = await supabaseUntyped
         .from("chat_thread")
         .update({ title: normalized })
         .eq("id", tid)
         .eq("widget_id", wid)
         .eq("is_deleted", false);
+      const error = attachPostgrestHttpMeta(rawError, status, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();
@@ -839,12 +856,13 @@ export async function updateThreadPrompt(
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { error } = await supabaseUntyped
+      const { error: rawError, status, statusText } = await supabaseUntyped
         .from("chat_thread")
         .update(update)
         .eq("id", tid)
         .eq("widget_id", wid)
         .eq("is_deleted", false);
+      const error = attachPostgrestHttpMeta(rawError, status, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await jitterSleep429();

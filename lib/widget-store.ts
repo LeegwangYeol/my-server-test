@@ -16,7 +16,7 @@ import {
   redactSecrets,
   toWellFormedUtf16,
 } from "./url-guard";
-import { is429OrQuotaError } from "./queue/fallback-queue";
+import { attachPostgrestHttpMeta, is429OrQuotaError } from "./queue/fallback-queue";
 
 export { isValidWidgetIconUrl, isValidWidgetBubbleSize };
 
@@ -205,12 +205,13 @@ export async function getWidget(id: string): Promise<WidgetRow | null> {
   const fetchPromise = (async (): Promise<WidgetRow | null> => {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const { data, error } = await supabaseUntyped
+        const { data, error: rawError, status, statusText } = await supabaseUntyped
           .from(TABLE)
           .select("*")
           .eq("id", trimmed)
           .eq("is_deleted", false)
           .maybeSingle();
+        const error = attachPostgrestHttpMeta(rawError, status, statusText);
 
         if (error) {
           if (attempt === 0 && is429OrQuotaError(error)) {
@@ -280,12 +281,13 @@ export async function getWidget(id: string): Promise<WidgetRow | null> {
 export async function listWidgetsRegistered(): Promise<WidgetRow[]> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { data, error } = await supabaseUntyped
+      const { data, error: rawError, status, statusText } = await supabaseUntyped
         .from(TABLE)
         .select("*")
         .eq("is_deleted", false)
         .order("updated_at", { ascending: false })
         .limit(500);
+      const error = attachPostgrestHttpMeta(rawError, status, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await new Promise((r) =>
@@ -464,11 +466,12 @@ export async function upsertWidget(
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { data, error } = await supabaseUntyped
+      const { data, error: rawError, status, statusText } = await supabaseUntyped
         .from(TABLE)
         .upsert(patch, { onConflict: "id" })
         .select("*")
         .single();
+      const error = attachPostgrestHttpMeta(rawError, status, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await new Promise((r) =>
@@ -511,10 +514,11 @@ export async function deleteWidget(id: string): Promise<boolean> {
   }
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { error } = await supabaseUntyped
+      const { error: rawError, status, statusText } = await supabaseUntyped
         .from(TABLE)
         .update({ is_deleted: true })
         .eq("id", trimmed);
+      const error = attachPostgrestHttpMeta(rawError, status, statusText);
       if (error) {
         if (attempt === 0 && is429OrQuotaError(error)) {
           await new Promise((r) =>
