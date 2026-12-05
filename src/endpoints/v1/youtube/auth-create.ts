@@ -13,7 +13,16 @@ function isValidOAuthRedirectUri(raw: string): boolean {
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    if (!parsed.hostname || parsed.username || parsed.password) return false;
+    if (
+      !parsed.hostname ||
+      parsed.hostname.startsWith(".") ||
+      parsed.hostname.endsWith(".") ||
+      parsed.hostname.includes("..") ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return false;
+    }
     if (parsed.port) {
       const port = Number(parsed.port);
       if (!Number.isInteger(port) || port < 1 || port > 65535) return false;

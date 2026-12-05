@@ -254,9 +254,39 @@ import {
   is429OrQuotaError,
   getQueuedMessagesForThread,
   getQueuedMessagesForThreads,
+  QUEUED_JOB_PROCESSING_SYM,
   registerDefaultDbHandler,
   type FallbackJob,
 } from "./queue/fallback-queue";
+
+function deduplicateProcessingRows(
+  dbRows: ChatMessageRow[],
+  queuedRows: ChatMessageRow[],
+): ChatMessageRow[] {
+  if (dbRows.length === 0 || queuedRows.length === 0) return queuedRows;
+  const hasProcessing = queuedRows.some(
+    (q) => Boolean((q as any)[QUEUED_JOB_PROCESSING_SYM]),
+  );
+  if (!hasProcessing) return queuedRows;
+
+  const sigKey = (r: ChatMessageRow) =>
+    `${r.thread_id}\0${r.role}\0${new Date(r.created_at).getTime()}\0${r.content}`;
+  const persistedCounts = new Map<string, number>();
+  for (const r of dbRows) {
+    const k = sigKey(r);
+    persistedCounts.set(k, (persistedCounts.get(k) ?? 0) + 1);
+  }
+  return queuedRows.filter((q) => {
+    if (!(q as any)[QUEUED_JOB_PROCESSING_SYM]) return true;
+    const k = sigKey(q);
+    const remaining = persistedCounts.get(k) ?? 0;
+    if (remaining > 0) {
+      persistedCounts.set(k, remaining - 1);
+      return false;
+    }
+    return true;
+  });
+}
 
 /* ─── messages ─────────────────────────────────────────────────────── */
 
@@ -311,9 +341,10 @@ export async function listMessages(
   }
 
   // Merge any pending unpersisted messages in dbFallbackQueue for this thread
-  const queuedRows = getQueuedMessagesForThread(tid);
+  const rawQueuedRows = getQueuedMessagesForThread(tid) as ChatMessageRow[];
+  const queuedRows = deduplicateProcessingRows(rows, rawQueuedRows);
   if (queuedRows.length > 0) {
-    rows = [...rows, ...(queuedRows as ChatMessageRow[])];
+    rows = [...rows, ...queuedRows];
     rows.sort((a, b) => {
       const dt =
         new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
@@ -713,7 +744,8 @@ export async function listThreads(
     const dbMsgs = (msgs as ChatMessageRow[]) ?? [];
     let combinedMsgs: ChatMessageRow[] = dbMsgs;
     if (dbFallbackQueue.size > 0) {
-      const queued = getQueuedMessagesForThreads(new Set(ids)) as ChatMessageRow[];
+      const rawQueued = getQueuedMessagesForThreads(new Set(ids)) as ChatMessageRow[];
+      const queued = deduplicateProcessingRows(dbMsgs, rawQueued);
       if (queued.length > 0) {
         combinedMsgs = [...dbMsgs, ...queued];
         combinedMsgs.sort(

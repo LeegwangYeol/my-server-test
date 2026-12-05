@@ -701788,7 +701788,7 @@ function isBlockedPrivateOrInternalHost(rawHost, options) {
   let host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "").replace(/\.+$/, "");
   if (!host || host.includes("..")) return true;
   if (!host.includes(".") && !host.includes(":")) return true;
-  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "instance-data" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me") || host === "localho.st" || host.endsWith(".localho.st") || host === "lacolhost.com" || host.endsWith(".lacolhost.com") || host === "rbndr.us" || host.endsWith(".rbndr.us") || host === "1u.ms" || host.endsWith(".1u.ms") || host.endsWith(".onion") || host.endsWith(".alt") || host.endsWith(".invalid") || host.endsWith(".in-addr.arpa") || host.endsWith(".ip6.arpa")) {
+  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "metadata.goog" || host.endsWith(".metadata.goog") || host === "instance-data" || host === "kubernetes.default" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "local.gd" || host.endsWith(".local.gd") || host === "localhost.direct" || host.endsWith(".localhost.direct") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me") || host === "localho.st" || host.endsWith(".localho.st") || host === "lacolhost.com" || host.endsWith(".lacolhost.com") || host === "rbndr.us" || host.endsWith(".rbndr.us") || host === "1u.ms" || host.endsWith(".1u.ms") || host.endsWith(".onion") || host.endsWith(".alt") || host.endsWith(".invalid") || host.endsWith(".in-addr.arpa") || host.endsWith(".ip6.arpa")) {
     return true;
   }
   if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(host)) {
@@ -702344,17 +702344,30 @@ var defaultDbInsertHandler = null;
 function registerDefaultDbHandler(fn) {
   defaultDbInsertHandler = fn;
 }
+var QUEUED_JOB_PROCESSING_SYM = /* @__PURE__ */ Symbol.for(
+  "tokki.queuedJobProcessing"
+);
 function getQueuedMessagesForThread(threadId) {
   if (!threadId || dbFallbackQueue.size === 0) return [];
   return dbFallbackQueue.getAllJobs().filter(
     (job) => (job.status === "pending" || job.status === "processing") && job.payload?.threadId === threadId && job.type === "db_chat_message"
-  ).map((job, idx) => ({
-    id: -(idx + 1),
-    thread_id: threadId,
-    role: job.payload.role,
-    content: job.payload.content,
-    created_at: job.payload.createdAt || new Date(job.createdAt).toISOString()
-  }));
+  ).map((job, idx) => {
+    const row = {
+      id: -(idx + 1),
+      thread_id: threadId,
+      role: job.payload.role,
+      content: job.payload.content,
+      created_at: job.payload.createdAt || new Date(job.createdAt).toISOString()
+    };
+    if (job.status === "processing") {
+      Object.defineProperty(row, QUEUED_JOB_PROCESSING_SYM, {
+        value: true,
+        enumerable: false,
+        configurable: true
+      });
+    }
+    return row;
+  });
 }
 function getQueuedMessagesForThreads(threadIds) {
   if (threadIds.size === 0 || dbFallbackQueue.size === 0) return [];
@@ -702363,13 +702376,21 @@ function getQueuedMessagesForThreads(threadIds) {
   for (const job of dbFallbackQueue.getAllJobs()) {
     if ((job.status === "pending" || job.status === "processing") && job.type === "db_chat_message" && typeof job.payload?.threadId === "string" && threadIds.has(job.payload.threadId)) {
       idx++;
-      results.push({
+      const row = {
         id: -idx,
         thread_id: job.payload.threadId,
         role: job.payload.role,
         content: job.payload.content,
         created_at: job.payload.createdAt || new Date(job.createdAt).toISOString()
-      });
+      };
+      if (job.status === "processing") {
+        Object.defineProperty(row, QUEUED_JOB_PROCESSING_SYM, {
+          value: true,
+          enumerable: false,
+          configurable: true
+        });
+      }
+      results.push(row);
     }
   }
   return results;
@@ -702472,7 +702493,9 @@ function isValidOAuthRedirectUri(raw) {
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    if (!parsed.hostname || parsed.username || parsed.password) return false;
+    if (!parsed.hostname || parsed.hostname.startsWith(".") || parsed.hostname.endsWith(".") || parsed.hostname.includes("..") || parsed.username || parsed.password) {
+      return false;
+    }
     if (parsed.port) {
       const port = Number(parsed.port);
       if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
@@ -703288,8 +703311,12 @@ var v1ReplyList = (app) => {
           success: t.Boolean(),
           message: t.String(),
           data: t.Object({
+            kind: t.Optional(t.String()),
+            etag: t.Optional(t.String()),
             items: t.Array(
               t.Object({
+                kind: t.Optional(t.String()),
+                etag: t.Optional(t.String()),
                 id: t.String(),
                 snippet: t.Object({
                   textDisplay: t.Optional(t.String()),
@@ -712440,8 +712467,11 @@ var OpenAICompatibleProvider = class {
           reader.read(),
           new Promise((_, reject) => {
             chunkTimer = setTimeout(() => {
-              timedOutErr = new Error(
-                `[${this.name}] STREAM_TIMEOUT: SSE stalled for ${effectiveChunkTimeoutMs}ms`
+              timedOutErr = Object.assign(
+                new Error(
+                  `[${this.name}] STREAM_TIMEOUT: SSE stalled for ${effectiveChunkTimeoutMs}ms`
+                ),
+                { name: "TimeoutError", statusCode: 504, code: "DEADLINE_TIMEOUT" }
               );
               reject(timedOutErr);
               void reader.cancel("STREAM_TIMEOUT").catch(() => {
@@ -714162,8 +714192,11 @@ var RotatingLLMProvider = class {
               streamStatusCode = 504;
               streamCooldownMs = 2e3;
               streamErrorMessage = `SSE stream stalled > ${this.chunkTimeoutMs}ms`;
-              timedOutError = new Error(
-                `STREAM_TIMEOUT: Upstream SSE stalled for ${this.chunkTimeoutMs}ms`
+              timedOutError = Object.assign(
+                new Error(
+                  `STREAM_TIMEOUT: Upstream SSE stalled for ${this.chunkTimeoutMs}ms`
+                ),
+                { name: "TimeoutError", statusCode: 504, code: "DEADLINE_TIMEOUT" }
               );
               reject(timedOutError);
               void reader.cancel("STREAM_TIMEOUT").catch(() => {
@@ -714223,6 +714256,15 @@ var RotatingLLMProvider = class {
         }
         const { done, value } = await readChunkWithTimeout();
         if (done) {
+          if (clientSignal?.aborted && isDeadlineTimeout()) {
+            streamStatusCode = 504;
+            streamCooldownMs = 2e3;
+            streamErrorMessage = "Server deadline timed out";
+            throw Object.assign(
+              new Error("STREAM_TIMEOUT: Server deadline timed out during SSE stream"),
+              { name: "TimeoutError", statusCode: 504, code: "DEADLINE_TIMEOUT" }
+            );
+          }
           buffer += decoder.decode();
           if (buffer.trim()) {
             const tailLine = buffer.trim();
@@ -714319,6 +714361,11 @@ var RotatingLLMProvider = class {
           streamCooldownMs = 2e3;
           if (!streamErrorMessage) {
             streamErrorMessage = "Server deadline timed out";
+          }
+          if (streamErr && typeof streamErr === "object") {
+            streamErr.name = "TimeoutError";
+            streamErr.statusCode = 504;
+            streamErr.code = "DEADLINE_TIMEOUT";
           }
           if (!streamErr || !String(streamErr?.message ?? "").includes("STREAM_TIMEOUT")) {
             throw Object.assign(
@@ -715130,6 +715177,7 @@ var UpstashRedisKeyStore = class {
       const activeLeases = this.memoryFallback.getActiveLeasesSnapshot();
       const pipeline = [];
       const brokenAccounts = /* @__PURE__ */ new Set();
+      const precheckCandidates = [];
       const cooldownStatesToEval = [];
       const warmupStatesToEval = [];
       for (const st of states) {
@@ -715137,20 +715185,7 @@ var UpstashRedisKeyStore = class {
           continue;
         }
         if (st.status === "EXHAUSTED") {
-          pipeline.push([
-            "HSET",
-            `openrouter:key:${st.id}`,
-            "state",
-            "EXHAUSTED",
-            "last_error_code",
-            String(st.lastStatusCode ?? 402),
-            "last_error_message",
-            sliceWellFormedUtf16(st.lastErrorMessage ?? "Exhausted", 200)
-          ]);
-          if (st.lastStatusCode === 402 && st.accountId && !brokenAccounts.has(st.accountId)) {
-            brokenAccounts.add(st.accountId);
-            pipeline.push(["SET", `openrouter:account:${st.accountId}:broken`, "1", "EX", "86400"]);
-          }
+          precheckCandidates.push(st);
         } else if ((st.status === "RATE_LIMITED" || st.status === "TRANSIENT_BACKOFF") && Number.isFinite(st.cooldownUntil) && st.cooldownUntil > now) {
           if (!this.pendingCooldownReconciliations.has(st.id)) {
             cooldownStatesToEval.push(st);
@@ -715158,13 +715193,76 @@ var UpstashRedisKeyStore = class {
         } else if (st.status === "WARMUP") {
           warmupStatesToEval.push(st);
         } else if (st.status === "ACTIVE" && ((st.consecutiveFailures || 0) > 0 || (st.consecutive429s || 0) > 0)) {
+          precheckCandidates.push(st);
+        }
+      }
+      const remoteMetaById = /* @__PURE__ */ new Map();
+      if (precheckCandidates.length > 0) {
+        const hmgetPipeline = precheckCandidates.map((st) => [
+          "HMGET",
+          `openrouter:key:${st.id}`,
+          "state",
+          "last_error_code",
+          "consecutive_failures",
+          "consecutive_429s"
+        ]);
+        const hmRes = await this.execPipeline(hmgetPipeline);
+        precheckCandidates.forEach((st, idx) => {
+          const arr = hmRes?.[idx]?.result;
+          if (Array.isArray(arr)) {
+            remoteMetaById.set(st.id, {
+              state: typeof arr[0] === "string" ? arr[0] : "",
+              code: Number(arr[1] ?? 0) || 0,
+              fails: Number(arr[2] ?? 0) || 0,
+              c429: Number(arr[3] ?? 0) || 0
+            });
+          }
+        });
+      }
+      for (const st of precheckCandidates) {
+        const remote = remoteMetaById.get(st.id);
+        if (remote?.state === "DISABLED") {
+          continue;
+        }
+        if (st.status === "EXHAUSTED") {
+          const peerRevoked = remote?.state === "EXHAUSTED" && (remote.code === 401 || remote.code === 403);
+          if (!peerRevoked) {
+            pipeline.push([
+              "HSET",
+              `openrouter:key:${st.id}`,
+              "state",
+              "EXHAUSTED",
+              "last_error_code",
+              String(st.lastStatusCode ?? 402),
+              "last_error_message",
+              sliceWellFormedUtf16(st.lastErrorMessage ?? "Exhausted", 200)
+            ]);
+          }
+          if (st.lastStatusCode === 402 && st.accountId && !brokenAccounts.has(st.accountId)) {
+            brokenAccounts.add(st.accountId);
+            pipeline.push(["SET", `openrouter:account:${st.accountId}:broken`, "1", "EX", "86400"]);
+          }
+        } else if (st.status === "ACTIVE") {
+          if (remote?.state === "EXHAUSTED") {
+            continue;
+          }
+          const mergedFails = Math.max(
+            0,
+            Math.floor(st.consecutiveFailures || 0),
+            Math.floor(remote?.fails || 0)
+          );
+          const merged429s = Math.max(
+            0,
+            Math.floor(st.consecutive429s || 0),
+            Math.floor(remote?.c429 || 0)
+          );
           pipeline.push([
             "HSET",
             `openrouter:key:${st.id}`,
             "consecutive_failures",
-            String(Math.max(0, Math.floor(st.consecutiveFailures || 0))),
+            String(mergedFails),
             "consecutive_429s",
-            String(Math.max(0, Math.floor(st.consecutive429s || 0)))
+            String(merged429s)
           ]);
         }
       }
@@ -715897,7 +715995,7 @@ function createRotatingOrConfiguredProvider() {
       name: "custom",
       baseUrl,
       apiKey: singleKey2,
-      defaultModel: process.env.LLM_MODEL ?? "gpt-4o-mini"
+      defaultModel: process.env.LLM_MODEL?.trim() || "gpt-4o-mini"
     });
   }
   const singleKey = process.env.LLM_API_KEY?.trim();
@@ -716164,6 +716262,29 @@ async function getThread(threadId, widgetId) {
   }
   return null;
 }
+function deduplicateProcessingRows(dbRows, queuedRows) {
+  if (dbRows.length === 0 || queuedRows.length === 0) return queuedRows;
+  const hasProcessing = queuedRows.some(
+    (q) => Boolean(q[QUEUED_JOB_PROCESSING_SYM])
+  );
+  if (!hasProcessing) return queuedRows;
+  const sigKey = (r) => `${r.thread_id}\0${r.role}\0${new Date(r.created_at).getTime()}\0${r.content}`;
+  const persistedCounts = /* @__PURE__ */ new Map();
+  for (const r of dbRows) {
+    const k = sigKey(r);
+    persistedCounts.set(k, (persistedCounts.get(k) ?? 0) + 1);
+  }
+  return queuedRows.filter((q) => {
+    if (!q[QUEUED_JOB_PROCESSING_SYM]) return true;
+    const k = sigKey(q);
+    const remaining = persistedCounts.get(k) ?? 0;
+    if (remaining > 0) {
+      persistedCounts.set(k, remaining - 1);
+      return false;
+    }
+    return true;
+  });
+}
 async function listMessages(threadId, limit = 50) {
   const tid = normalizeStoreId(threadId);
   if (!tid) return [];
@@ -716198,7 +716319,8 @@ async function listMessages(threadId, limit = 50) {
       break;
     }
   }
-  const queuedRows = getQueuedMessagesForThread(tid);
+  const rawQueuedRows = getQueuedMessagesForThread(tid);
+  const queuedRows = deduplicateProcessingRows(rows, rawQueuedRows);
   if (queuedRows.length > 0) {
     rows = [...rows, ...queuedRows];
     rows.sort((a, b) => {
@@ -716449,7 +716571,8 @@ async function listThreads(widgetId, limit = 100) {
     const dbMsgs = msgs ?? [];
     let combinedMsgs = dbMsgs;
     if (dbFallbackQueue.size > 0) {
-      const queued = getQueuedMessagesForThreads(new Set(ids));
+      const rawQueued = getQueuedMessagesForThreads(new Set(ids));
+      const queued = deduplicateProcessingRows(dbMsgs, rawQueued);
       if (queued.length > 0) {
         combinedMsgs = [...dbMsgs, ...queued];
         combinedMsgs.sort(
@@ -720576,6 +720699,7 @@ function inspectRootJsonObject(text, reqPath = "/v2/ask") {
   const firstSlice = /* @__PURE__ */ new Map();
   const duplicateValues = /* @__PURE__ */ new Map();
   const objectFieldSpans = /* @__PURE__ */ Object.create(null);
+  const perKeyRawChars = /* @__PURE__ */ new Map();
   let rootPropCount = 0;
   let protoPayloadChars = 0;
   let structuralWsChars = 0;
@@ -720691,34 +720815,36 @@ function inspectRootJsonObject(text, reqPath = "/v2/ask") {
       continue;
     }
     if (typeof keyName !== "string") continue;
+    const cumulativeKeyRaw = (perKeyRawChars.get(keyName) ?? 0) + valNonWsSpan;
+    perKeyRawChars.set(keyName, cumulativeKeyRaw);
     if (firstValChar === 123 || firstValChar === 91) {
       const prevSpan = objectFieldSpans[keyName] ?? 0;
-      if (valNonWsSpan > prevSpan) {
-        objectFieldSpans[keyName] = valNonWsSpan;
+      if (cumulativeKeyRaw > prevSpan) {
+        objectFieldSpans[keyName] = cumulativeKeyRaw;
       }
     }
     if (keyName === "__proto__" || keyName === "constructor" || keyName === "prototype") {
       protoPayloadChars += keyEnd - keyStart + rawValSpan;
     } else if (keyName === "widgetId") {
-      if (rawValSpan > widgetIdRawChars) {
-        widgetIdRawChars = rawValSpan;
+      if (cumulativeKeyRaw > widgetIdRawChars) {
+        widgetIdRawChars = cumulativeKeyRaw;
       }
     } else if (isAsk && keyName === "message") {
-      if (rawValSpan > messageRawChars) {
-        messageRawChars = rawValSpan;
+      if (cumulativeKeyRaw > messageRawChars) {
+        messageRawChars = cumulativeKeyRaw;
       }
     } else if (isAsk && keyName === "accessToken") {
-      if (rawValSpan > accessTokenRawChars) {
-        accessTokenRawChars = rawValSpan;
+      if (cumulativeKeyRaw > accessTokenRawChars) {
+        accessTokenRawChars = cumulativeKeyRaw;
       }
     } else if ((isView || isAsk) && keyName === "threadId") {
-      if (rawValSpan > threadIdRawChars) {
-        threadIdRawChars = rawValSpan;
+      if (cumulativeKeyRaw > threadIdRawChars) {
+        threadIdRawChars = cumulativeKeyRaw;
       }
       totalKnownAuxRawChars += rawValSpan;
     } else if (isAsk && (keyName === "browserInfo" || keyName === "search")) {
-      if (rawValSpan > maxKnownAuxRawChars) {
-        maxKnownAuxRawChars = rawValSpan;
+      if (cumulativeKeyRaw > maxKnownAuxRawChars) {
+        maxKnownAuxRawChars = cumulativeKeyRaw;
       }
       totalKnownAuxRawChars += rawValSpan;
     } else {
@@ -720728,6 +720854,10 @@ function inspectRootJsonObject(text, reqPath = "/v2/ask") {
     if (!prevSlice) {
       firstSlice.set(keyName, [valStart, valEnd]);
     } else {
+      objectFieldSpans[keyName] = Math.max(
+        objectFieldSpans[keyName] ?? 0,
+        cumulativeKeyRaw
+      );
       let arr = duplicateValues.get(keyName);
       if (!arr) {
         try {

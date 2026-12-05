@@ -42,7 +42,10 @@ export function isBlockedPrivateOrInternalHost(
     host === "localhost" ||
     host === "metadata" ||
     host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host.endsWith(".metadata.goog") ||
     host === "instance-data" ||
+    host === "kubernetes.default" ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".localdomain") ||
@@ -62,6 +65,10 @@ export function isBlockedPrivateOrInternalHost(
     host.endsWith(".lvh.me") ||
     host === "localtest.me" ||
     host.endsWith(".localtest.me") ||
+    host === "local.gd" ||
+    host.endsWith(".local.gd") ||
+    host === "localhost.direct" ||
+    host.endsWith(".localhost.direct") ||
     host === "vcap.me" ||
     host.endsWith(".vcap.me") ||
     host === "nip.io" ||

@@ -717,4 +717,192 @@ describe("Sequential 28 Endpoints Full Verification Suite", () => {
       expect(parsed.error).toContain("네이버 SMTP 미설정");
     });
   });
+
+  // ==========================================
+  // Section 8: 2026-12-06 Daily Diagnostics Regressions
+  // ==========================================
+  describe("Category 8: 2026-12-06 Daily Diagnostics Auto-Remediation Guards", () => {
+    it("deduplicates mid-replay processing jobs in listMessages and listThreads once committed to Postgres without hiding uncommitted jobs", async () => {
+      const { listMessages, listThreads }: any = await import(
+        "../lib/chat-store?real-20261206" as any
+      );
+      const { dbFallbackQueue } = await import("../lib/queue/fallback-queue");
+
+      const origFetch = globalThis.fetch;
+      const prevUrl = process.env.SUPABASE_URL;
+      const prevKey = process.env.SUPABASE_SERVICE_KEY;
+      try {
+        process.env.SUPABASE_URL = "https://mock-replay-dedup.local";
+        process.env.SUPABASE_SERVICE_KEY = "mock-service-key-20261206";
+        dbFallbackQueue.clear();
+
+        const tsIso = "2026-12-06T03:00:00.123Z";
+        const tsPg = "2026-12-06T03:00:00.123+00:00";
+
+        // Enqueue two jobs: j1 (processing, already committed to DB) and j2 (processing, not yet committed)
+        const j1 = dbFallbackQueue.enqueue(
+          {
+            threadId: "tid-dedup-1",
+            role: "user",
+            content: "동시 리플레이 중복 방지 검증",
+            createdAt: tsIso,
+          },
+          { type: "db_chat_message", initialDelayMs: 0 },
+        );
+        const j2 = dbFallbackQueue.enqueue(
+          {
+            threadId: "tid-dedup-1",
+            role: "assistant",
+            content: "아직 커밋 전인 응답",
+            createdAt: "2026-12-06T03:00:01.000Z",
+          },
+          { type: "db_chat_message", initialDelayMs: 0 },
+        );
+        dbFallbackQueue.markProcessing(j1.id);
+        dbFallbackQueue.markProcessing(j2.id);
+
+        globalThis.fetch = (async (input: any) => {
+          const u = new URL(typeof input === "string" ? input : input.url);
+          if (u.hostname === "mock-replay-dedup.local") {
+            if (u.pathname.endsWith("/chat_thread")) {
+              return new Response(
+                JSON.stringify([
+                  {
+                    id: "tid-dedup-1",
+                    widget_id: "wid-dedup",
+                    is_deleted: false,
+                    created_at: tsPg,
+                    updated_at: tsPg,
+                  },
+                ]),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+            if (u.pathname.endsWith("/chat_message")) {
+              return new Response(
+                JSON.stringify([
+                  {
+                    id: 77,
+                    thread_id: "tid-dedup-1",
+                    role: "user",
+                    content: "동시 리플레이 중복 방지 검증",
+                    created_at: tsPg,
+                  },
+                ]),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+          }
+          return origFetch(input);
+        }) as any;
+
+        const msgs = await listMessages("tid-dedup-1", 50);
+        expect(msgs.length).toBe(2);
+        expect(msgs[0]?.id).toBe(77);
+        expect(msgs[0]?.content).toBe("동시 리플레이 중복 방지 검증");
+        expect(msgs[1]?.content).toBe("아직 커밋 전인 응답");
+
+        const threads = await listThreads("wid-dedup", 10);
+        expect(threads.length).toBe(1);
+        expect(threads[0]?.message_count).toBe(2);
+      } finally {
+        dbFallbackQueue.clear();
+        globalThis.fetch = origFetch;
+        if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+        else process.env.SUPABASE_URL = prevUrl;
+        if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_KEY;
+        else process.env.SUPABASE_SERVICE_KEY = prevKey;
+      }
+    });
+
+    it("blocks GCE metadata.goog, kubernetes.default, and local.gd/localhost.direct SSRF hosts plus dot-only OAuth redirectUris", async () => {
+      const { isBlockedPrivateOrInternalHost, isValidWidgetIconUrl } =
+        await import("../lib/url-guard");
+
+      for (const blockedHost of [
+        "metadata.goog",
+        "internal.metadata.goog.",
+        "kubernetes.default",
+        "local.gd",
+        "app.local.gd",
+        "localhost.direct",
+        "sub.localhost.direct",
+      ]) {
+        expect(isBlockedPrivateOrInternalHost(blockedHost)).toBe(true);
+        expect(isValidWidgetIconUrl(`https://${blockedHost}/icon.png`)).toBe(
+          false,
+        );
+      }
+
+      const badOauthRes = await app.handle(
+        jsonPost("/v1/youtube/auth/create", {
+          clientId: "123456789-abcdefg.apps.googleusercontent.com",
+          clientSecret: "GOCSPX-abcdef123456",
+          redirectUri: "https://.../oauth/callback",
+        }),
+      );
+      expect(badOauthRes.status).toBe(400);
+
+      const doubleDotOauthRes = await app.handle(
+        jsonPost("/v1/youtube/auth/create", {
+          clientId: "123456789-abcdefg.apps.googleusercontent.com",
+          clientSecret: "GOCSPX-abcdef123456",
+          redirectUri: "https://evil..example.com/oauth/callback",
+        }),
+      );
+      expect(doubleDotOauthRes.status).toBe(400);
+    });
+
+    it("falls back to gpt-4o-mini when LLM_PROVIDER=custom has whitespace-only LLM_MODEL", async () => {
+      const { createRotatingOrConfiguredProvider } = await import(
+        "../lib/llm/factory"
+      );
+      const prevProv = process.env.LLM_PROVIDER;
+      const prevKey = process.env.LLM_API_KEY;
+      const prevBase = process.env.LLM_BASE_URL;
+      const prevModel = process.env.LLM_MODEL;
+      const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+      const origFetch = globalThis.fetch;
+      try {
+        delete process.env.OPENROUTER_API_KEYS;
+        process.env.LLM_PROVIDER = "custom";
+        process.env.LLM_API_KEY = "sk-custom-test-key-12345";
+        process.env.LLM_BASE_URL = "https://llm-gateway.example.com/v1";
+        process.env.LLM_MODEL = "   ";
+
+        let capturedModel = "";
+        globalThis.fetch = (async (_input: any, init?: RequestInit) => {
+          const parsed = JSON.parse(String(init?.body ?? "{}"));
+          capturedModel = parsed.model;
+          return new Response(
+            'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }) as any;
+
+        const provider = createRotatingOrConfiguredProvider();
+        expect(provider).not.toBeNull();
+        const out: string[] = [];
+        for await (const tok of provider!.stream({
+          messages: [{ role: "user", content: "ping" }],
+        })) {
+          out.push(tok);
+        }
+        expect(out.join("")).toBe("ok");
+        expect(capturedModel).toBe("gpt-4o-mini");
+      } finally {
+        globalThis.fetch = origFetch;
+        if (prevProv === undefined) delete process.env.LLM_PROVIDER;
+        else process.env.LLM_PROVIDER = prevProv;
+        if (prevKey === undefined) delete process.env.LLM_API_KEY;
+        else process.env.LLM_API_KEY = prevKey;
+        if (prevBase === undefined) delete process.env.LLM_BASE_URL;
+        else process.env.LLM_BASE_URL = prevBase;
+        if (prevModel === undefined) delete process.env.LLM_MODEL;
+        else process.env.LLM_MODEL = prevModel;
+        if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+        else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+      }
+    });
+  });
 });

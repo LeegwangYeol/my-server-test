@@ -247,9 +247,18 @@ async function run() {
     { to: "01012345678", text: "Test SMS" },
     [401]
   );
+  await testEndpoint(
+    "28",
+    "Admin LLM Generate (Unauthorized Guard)",
+    "/v2/admin/llm/generate",
+    "POST",
+    {},
+    { prompt: "Test generation" },
+    [401]
+  );
 
   // Category 5: Serverless Platform Sanity
-  await testEndpoint("28", "Serverless Hello Sanity", "/api/hello", "GET", {}, null, [200]);
+  await testEndpoint("29", "Serverless Hello Sanity", "/api/hello", "GET", {}, null, [200]);
 
   // Dormant Endpoints Spot Check (Should all return 404)
   console.log(`\n=== DORMANT UNMOUNTED ROUTE SPOT CHECK (EXPECT 404) ===`);

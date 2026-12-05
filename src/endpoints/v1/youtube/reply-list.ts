@@ -159,8 +159,12 @@ export const v1ReplyList = (app: any) => {
           success: t.Boolean(),
           message: t.String(),
           data: t.Object({
+            kind: t.Optional(t.String()),
+            etag: t.Optional(t.String()),
             items: t.Array(
               t.Object({
+                kind: t.Optional(t.String()),
+                etag: t.Optional(t.String()),
                 id: t.String(),
                 snippet: t.Object({
                   textDisplay: t.Optional(t.String()),

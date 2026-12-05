@@ -339,7 +339,7 @@ export function createRotatingOrConfiguredProvider(): LLMProvider | null {
       name: "custom",
       baseUrl,
       apiKey: singleKey,
-      defaultModel: process.env.LLM_MODEL ?? "gpt-4o-mini",
+      defaultModel: process.env.LLM_MODEL?.trim() || "gpt-4o-mini",
     });
   }
 

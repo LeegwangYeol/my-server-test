@@ -705,6 +705,10 @@ export async function processDbQueue(
   );
 }
 
+export const QUEUED_JOB_PROCESSING_SYM = Symbol.for(
+  "tokki.queuedJobProcessing",
+);
+
 /**
  * Returns in-memory pending fallback messages for a thread to prevent data loss.
  */
@@ -718,14 +722,24 @@ export function getQueuedMessagesForThread(threadId: string) {
         job.payload?.threadId === threadId &&
         job.type === "db_chat_message",
     )
-    .map((job, idx) => ({
-      id: -(idx + 1),
-      thread_id: threadId,
-      role: job.payload.role,
-      content: job.payload.content,
-      created_at:
-        job.payload.createdAt || new Date(job.createdAt).toISOString(),
-    }));
+    .map((job, idx) => {
+      const row = {
+        id: -(idx + 1),
+        thread_id: threadId,
+        role: job.payload.role,
+        content: job.payload.content,
+        created_at:
+          job.payload.createdAt || new Date(job.createdAt).toISOString(),
+      };
+      if (job.status === "processing") {
+        Object.defineProperty(row, QUEUED_JOB_PROCESSING_SYM, {
+          value: true,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      return row;
+    });
 }
 
 /**
@@ -750,14 +764,22 @@ export function getQueuedMessagesForThreads(threadIds: ReadonlySet<string>) {
       threadIds.has(job.payload.threadId)
     ) {
       idx++;
-      results.push({
+      const row = {
         id: -idx,
         thread_id: job.payload.threadId,
         role: job.payload.role,
         content: job.payload.content,
         created_at:
           job.payload.createdAt || new Date(job.createdAt).toISOString(),
-      });
+      };
+      if (job.status === "processing") {
+        Object.defineProperty(row, QUEUED_JOB_PROCESSING_SYM, {
+          value: true,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      results.push(row);
     }
   }
   return results;
