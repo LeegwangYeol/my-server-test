@@ -2683,6 +2683,247 @@ describe("Adversarial Security Test Suite (Requirement R2)", () => {
           globalThis.fetch = origFetchSync;
         }
       });
+
+      test("2026-12-06 Hardening: surfaces 504 DEADLINE_TIMEOUT on RotatingLLMProvider mid-stream deadline cancel & chunk stalls, guards Upstash reconcileL1StatesToRedis against clobbering DISABLED/401/monotonic counters, and blocks duplicate-key \\uXXXX aux amplification with 413", async () => {
+        const { RotatingLLMProvider } = await import("../lib/llm/rotating-provider");
+        const { OpenAICompatibleProvider } = await import("../lib/llm/openai-compatible");
+        const { MemoryKeyStore } = await import("../lib/llm/key-manager/stores/memory");
+        const { UpstashRedisKeyStore } = await import("../lib/llm/key-manager/stores/upstash-redis");
+
+        // 1a. RotatingLLMProvider mid-stream deadline cancellation (reader.cancel -> done:true) throws 504 DEADLINE_TIMEOUT instead of silently resolving partial text, while reclaiming ZSET lease
+        const origFetch = globalThis.fetch;
+        try {
+          globalThis.fetch = (async () => {
+            const enc = new TextEncoder();
+            const stream = new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  enc.encode('data: {"choices":[{"delta":{"content":"Partial "}}]}\n\n'),
+                );
+                // Hang indefinitely without sending [DONE]
+              },
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: { "content-type": "text/event-stream" },
+            });
+          }) as any;
+
+          const mem = new MemoryKeyStore();
+          const cfgMap = new Map([
+            [
+              "k-deadline",
+              { id: "k-deadline", apiKey: "sk-or-dl-123456", tier: 0, weight: 10, maxConcurrency: 3 },
+            ],
+          ]);
+          await mem.syncKeys(Array.from(cfgMap.values()));
+          const rot = new RotatingLLMProvider(mem, cfgMap, { chunkTimeoutMs: 25_000 });
+
+          const deadlineCtrl = new AbortController();
+          setTimeout(() => {
+            deadlineCtrl.abort(
+              Object.assign(new Error("Operation timed out after 30ms"), { name: "TimeoutError" }),
+            );
+          }, 30);
+
+          let caughtErr: any = null;
+          const yielded: string[] = [];
+          try {
+            for await (const tok of rot.stream(
+              { messages: [{ role: "user", content: "test" }] },
+              deadlineCtrl.signal,
+            )) {
+              yielded.push(tok);
+            }
+          } catch (err) {
+            caughtErr = err;
+          }
+          expect(yielded).toEqual(["Partial "]);
+          expect(caughtErr).toBeTruthy();
+          expect(caughtErr.statusCode).toBe(504);
+          expect(caughtErr.code).toBe("DEADLINE_TIMEOUT");
+          expect(await mem.getActiveLeaseCount("k-deadline")).toBe(0);
+          const dlState = (await mem.getAllStates()).find((s) => s.id === "k-deadline");
+          expect(dlState?.lastStatusCode).toBe(504);
+          expect(dlState?.consecutiveFailures).toBe(1);
+
+          // 1b. Chunk stall timeout attaches statusCode=504 & code=DEADLINE_TIMEOUT on both providers
+          const rotStall = new RotatingLLMProvider(mem, cfgMap, { chunkTimeoutMs: 50 });
+          let stallErr: any = null;
+          try {
+            for await (const _t of rotStall.stream({ messages: [{ role: "user", content: "stall" }] })) {
+              // consume first chunk then stall
+            }
+          } catch (err) {
+            stallErr = err;
+          }
+          expect(stallErr?.statusCode).toBe(504);
+          expect(stallErr?.code).toBe("DEADLINE_TIMEOUT");
+          expect(await mem.getActiveLeaseCount("k-deadline")).toBe(0);
+
+          const singleStall = new OpenAICompatibleProvider({
+            name: "single-stall",
+            baseUrl: "https://openrouter.ai/api/v1",
+            apiKey: "sk-single-stall-123456",
+            defaultModel: "openai/gpt-4o-mini",
+            chunkTimeoutMs: 50,
+          });
+          let singleStallErr: any = null;
+          try {
+            for await (const _t of singleStall.stream({ messages: [{ role: "user", content: "stall" }] })) {
+              // consume first chunk then stall
+            }
+          } catch (err) {
+            singleStallErr = err;
+          }
+          expect(singleStallErr?.statusCode).toBe(504);
+          expect(singleStallErr?.code).toBe("DEADLINE_TIMEOUT");
+        } finally {
+          globalThis.fetch = origFetch;
+        }
+
+        // 2. UpstashRedisKeyStore.reconcileL1StatesToRedis() preserves DISABLED / 401 revocations and monotonic higher failure counters in Redis
+        const origFetchRedis = globalThis.fetch;
+        try {
+          let redisReady = false;
+          const redisHashes = new Map<string, Record<string, string>>([
+            [
+              "openrouter:key:k-op-disabled",
+              { state: "DISABLED", last_error_code: "0", consecutive_failures: "0", consecutive_429s: "0" },
+            ],
+            [
+              "openrouter:key:k-peer-401",
+              { state: "EXHAUSTED", last_error_code: "401", consecutive_failures: "0", consecutive_429s: "0" },
+            ],
+            [
+              "openrouter:key:k-peer-high-cnt",
+              { state: "ACTIVE", consecutive_failures: "4", consecutive_429s: "5" },
+            ],
+          ]);
+
+          globalThis.fetch = (async (input: any, init?: RequestInit) => {
+            const u = String(typeof input === "string" ? input : input.url);
+            if (!u.includes("mock-upstash-20261206.local")) {
+              return origFetchRedis(input, init);
+            }
+            if (!redisReady) {
+              return new Response("Cold start unavailable", { status: 503 });
+            }
+            const parsed = JSON.parse(String(init?.body ?? "[]"));
+            if (u.endsWith("/pipeline")) {
+              const out = parsed.map((cmd: string[]) => {
+                const op = String(cmd[0] ?? "").toUpperCase();
+                if (op === "HMGET") {
+                  const hk = cmd[1];
+                  const cur = redisHashes.get(hk) || {};
+                  return {
+                    result: cmd.slice(2).map((field) => (field in cur ? cur[field] : null)),
+                  };
+                }
+                if (op === "HSET") {
+                  const hk = cmd[1];
+                  const cur = redisHashes.get(hk) || {};
+                  for (let i = 2; i < cmd.length; i += 2) {
+                    cur[cmd[i]] = String(cmd[i + 1]);
+                  }
+                  redisHashes.set(hk, cur);
+                } else if (op === "HSETNX") {
+                  const hk = cmd[1];
+                  const cur = redisHashes.get(hk) || {};
+                  if (!(cmd[2] in cur)) cur[cmd[2]] = String(cmd[3]);
+                  redisHashes.set(hk, cur);
+                }
+                return { result: "OK" };
+              });
+              return new Response(JSON.stringify(out), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (u.endsWith("/eval")) {
+              const script = String(parsed[0] ?? "");
+              if (script.includes("ERR_NO_KEYS_CONFIGURED")) {
+                return new Response(
+                  JSON.stringify({ result: ["k-peer-high-cnt", "k-peer-high-cnt:1:tok"] }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              const hkRaw = String(parsed[2] ?? "");
+              const hk = hkRaw.startsWith("openrouter:key:") ? hkRaw : `openrouter:key:${hkRaw}`;
+              const cur = redisHashes.get(hk) || { state: "ACTIVE" };
+              if (script.includes("ALREADY_RELEASED")) {
+                const stCode = Number(parsed[4] ?? 0);
+                if (stCode === 402 && cur.state !== "DISABLED") {
+                  const prevCode = Number(cur.last_error_code ?? 0);
+                  if (!(cur.state === "EXHAUSTED" && (prevCode === 401 || prevCode === 403))) {
+                    cur.state = "EXHAUSTED";
+                    cur.last_error_code = "402";
+                  }
+                }
+                redisHashes.set(hk, cur);
+              } else if (script.includes("min_f > cur_f")) {
+                if (cur.state !== "EXHAUSTED" && cur.state !== "DISABLED") {
+                  const minF = Number(parsed[3] ?? 0);
+                  const min429 = Number(parsed[4] ?? 0);
+                  if (minF > Number(cur.consecutive_failures ?? 0)) {
+                    cur.consecutive_failures = String(minF);
+                  }
+                  if (min429 > Number(cur.consecutive_429s ?? 0)) {
+                    cur.consecutive_429s = String(min429);
+                  }
+                  redisHashes.set(hk, cur);
+                }
+              }
+              return new Response(JSON.stringify({ result: "OK" }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
+          }) as any;
+
+          const memL1 = new MemoryKeyStore();
+          const upstash = new UpstashRedisKeyStore(
+            "https://mock-upstash-20261206.local",
+            "tok",
+            { timeoutMs: 50, memoryFallback: memL1 },
+          );
+          await upstash.syncKeys([
+            { id: "k-op-disabled", apiKey: "sk-1", accountId: "acc-a", tier: 0, weight: 10, maxConcurrency: 5 },
+            { id: "k-peer-401", apiKey: "sk-2", accountId: "acc-b", tier: 0, weight: 10, maxConcurrency: 5 },
+            { id: "k-peer-high-cnt", apiKey: "sk-3", accountId: "acc-c", tier: 1, weight: 10, maxConcurrency: 5 },
+          ]);
+
+          // Simulate L1 having 402 EXHAUSTED on k-op-disabled & k-peer-401, and smaller counters (1, 0) on k-peer-high-cnt
+          await memL1.releaseKey("k-op-disabled", "l1-402a", 402, Infinity, "Wallet empty");
+          await memL1.releaseKey("k-peer-401", "l1-402b", 402, Infinity, "Wallet empty");
+          await memL1.releaseKey("k-peer-high-cnt", "l1-503", 503, 2000, "Single 503");
+
+          redisReady = true;
+          const reserved = await upstash.reserveKey();
+          expect(reserved?.keyId).toBe("k-peer-high-cnt");
+          expect(redisHashes.get("openrouter:key:k-op-disabled")?.state).toBe("DISABLED");
+          expect(redisHashes.get("openrouter:key:k-peer-401")?.last_error_code).toBe("401");
+          expect(redisHashes.get("openrouter:key:k-peer-high-cnt")?.consecutive_failures).toBe("4");
+          expect(redisHashes.get("openrouter:key:k-peer-high-cnt")?.consecutive_429s).toBe("5");
+        } finally {
+          globalThis.fetch = origFetchRedis;
+        }
+
+        // 3. Duplicate-key \uXXXX escape amplification across browserInfo/search on /v2/ask is blocked with HTTP 413
+        const esc260 = "\\u0041".repeat(260); // 1,560 raw wire chars -> 260 parsed chars
+        const dupEscAskBody =
+          `{"widgetId":"${VALID_WIDGET_ID}","message":"hi","browserInfo":"${esc260}","browserInfo":"${esc260}"}`;
+        expect(dupEscAskBody.length).toBeLessThan(4000);
+        const dupRes = await app.handle(
+          new Request("http://localhost/v2/ask", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: dupEscAskBody,
+          }),
+        );
+        expect(dupRes.status).toBe(413);
+      });
     });
   });
 });

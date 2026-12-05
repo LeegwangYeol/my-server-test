@@ -310,8 +310,11 @@ export class RotatingLLMProvider implements LLMProvider {
               streamStatusCode = 504;
               streamCooldownMs = 2000;
               streamErrorMessage = `SSE stream stalled > ${this.chunkTimeoutMs}ms`;
-              timedOutError = new Error(
-                `STREAM_TIMEOUT: Upstream SSE stalled for ${this.chunkTimeoutMs}ms`,
+              timedOutError = Object.assign(
+                new Error(
+                  `STREAM_TIMEOUT: Upstream SSE stalled for ${this.chunkTimeoutMs}ms`,
+                ),
+                { name: "TimeoutError", statusCode: 504, code: "DEADLINE_TIMEOUT" },
               );
               reject(timedOutError);
               void reader.cancel("STREAM_TIMEOUT").catch(() => {});
@@ -377,6 +380,15 @@ export class RotatingLLMProvider implements LLMProvider {
 
         const { done, value } = await readChunkWithTimeout();
         if (done) {
+          if (clientSignal?.aborted && isDeadlineTimeout()) {
+            streamStatusCode = 504;
+            streamCooldownMs = 2000;
+            streamErrorMessage = "Server deadline timed out";
+            throw Object.assign(
+              new Error("STREAM_TIMEOUT: Server deadline timed out during SSE stream"),
+              { name: "TimeoutError", statusCode: 504, code: "DEADLINE_TIMEOUT" },
+            );
+          }
           buffer += decoder.decode();
           if (buffer.trim()) {
             const tailLine = buffer.trim();
@@ -480,6 +492,11 @@ export class RotatingLLMProvider implements LLMProvider {
           streamCooldownMs = 2000;
           if (!streamErrorMessage) {
             streamErrorMessage = "Server deadline timed out";
+          }
+          if (streamErr && typeof streamErr === "object") {
+            streamErr.name = "TimeoutError";
+            streamErr.statusCode = 504;
+            streamErr.code = "DEADLINE_TIMEOUT";
           }
           if (!streamErr || !String(streamErr?.message ?? "").includes("STREAM_TIMEOUT")) {
             throw Object.assign(

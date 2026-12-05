@@ -571,6 +571,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
       const activeLeases = this.memoryFallback.getActiveLeasesSnapshot();
       const pipeline: any[][] = [];
       const brokenAccounts = new Set<string>();
+      const precheckCandidates: KeyRuntimeState[] = [];
       const cooldownStatesToEval: KeyRuntimeState[] = [];
       const warmupStatesToEval: KeyRuntimeState[] = [];
       for (const st of states) {
@@ -579,20 +580,7 @@ export class UpstashRedisKeyStore implements IKeyStore {
           continue;
         }
         if (st.status === 'EXHAUSTED') {
-          pipeline.push([
-            'HSET',
-            `openrouter:key:${st.id}`,
-            'state',
-            'EXHAUSTED',
-            'last_error_code',
-            String(st.lastStatusCode ?? 402),
-            'last_error_message',
-            sliceWellFormedUtf16(st.lastErrorMessage ?? 'Exhausted', 200),
-          ]);
-          if (st.lastStatusCode === 402 && st.accountId && !brokenAccounts.has(st.accountId)) {
-            brokenAccounts.add(st.accountId);
-            pipeline.push(['SET', `openrouter:account:${st.accountId}:broken`, '1', 'EX', '86400']);
-          }
+          precheckCandidates.push(st);
         } else if (
           (st.status === 'RATE_LIMITED' || st.status === 'TRANSIENT_BACKOFF') &&
           Number.isFinite(st.cooldownUntil) &&
@@ -607,13 +595,82 @@ export class UpstashRedisKeyStore implements IKeyStore {
           st.status === 'ACTIVE' &&
           ((st.consecutiveFailures || 0) > 0 || (st.consecutive429s || 0) > 0)
         ) {
+          precheckCandidates.push(st);
+        }
+      }
+
+      const remoteMetaById = new Map<
+        string,
+        { state: string; code: number; fails: number; c429: number }
+      >();
+      if (precheckCandidates.length > 0) {
+        const hmgetPipeline = precheckCandidates.map((st) => [
+          'HMGET',
+          `openrouter:key:${st.id}`,
+          'state',
+          'last_error_code',
+          'consecutive_failures',
+          'consecutive_429s',
+        ]);
+        const hmRes = await this.execPipeline(hmgetPipeline);
+        precheckCandidates.forEach((st, idx) => {
+          const arr = hmRes?.[idx]?.result;
+          if (Array.isArray(arr)) {
+            remoteMetaById.set(st.id, {
+              state: typeof arr[0] === 'string' ? arr[0] : '',
+              code: Number(arr[1] ?? 0) || 0,
+              fails: Number(arr[2] ?? 0) || 0,
+              c429: Number(arr[3] ?? 0) || 0,
+            });
+          }
+        });
+      }
+
+      for (const st of precheckCandidates) {
+        const remote = remoteMetaById.get(st.id);
+        if (remote?.state === 'DISABLED') {
+          continue;
+        }
+        if (st.status === 'EXHAUSTED') {
+          const peerRevoked =
+            remote?.state === 'EXHAUSTED' && (remote.code === 401 || remote.code === 403);
+          if (!peerRevoked) {
+            pipeline.push([
+              'HSET',
+              `openrouter:key:${st.id}`,
+              'state',
+              'EXHAUSTED',
+              'last_error_code',
+              String(st.lastStatusCode ?? 402),
+              'last_error_message',
+              sliceWellFormedUtf16(st.lastErrorMessage ?? 'Exhausted', 200),
+            ]);
+          }
+          if (st.lastStatusCode === 402 && st.accountId && !brokenAccounts.has(st.accountId)) {
+            brokenAccounts.add(st.accountId);
+            pipeline.push(['SET', `openrouter:account:${st.accountId}:broken`, '1', 'EX', '86400']);
+          }
+        } else if (st.status === 'ACTIVE') {
+          if (remote?.state === 'EXHAUSTED') {
+            continue;
+          }
+          const mergedFails = Math.max(
+            0,
+            Math.floor(st.consecutiveFailures || 0),
+            Math.floor(remote?.fails || 0)
+          );
+          const merged429s = Math.max(
+            0,
+            Math.floor(st.consecutive429s || 0),
+            Math.floor(remote?.c429 || 0)
+          );
           pipeline.push([
             'HSET',
             `openrouter:key:${st.id}`,
             'consecutive_failures',
-            String(Math.max(0, Math.floor(st.consecutiveFailures || 0))),
+            String(mergedFails),
             'consecutive_429s',
-            String(Math.max(0, Math.floor(st.consecutive429s || 0))),
+            String(merged429s),
           ]);
         }
       }

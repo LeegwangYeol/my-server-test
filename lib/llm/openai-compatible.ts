@@ -163,8 +163,11 @@ export class OpenAICompatibleProvider implements LLMProvider {
           reader.read(),
           new Promise<never>((_, reject) => {
             chunkTimer = setTimeout(() => {
-              timedOutErr = new Error(
-                `[${this.name}] STREAM_TIMEOUT: SSE stalled for ${effectiveChunkTimeoutMs}ms`,
+              timedOutErr = Object.assign(
+                new Error(
+                  `[${this.name}] STREAM_TIMEOUT: SSE stalled for ${effectiveChunkTimeoutMs}ms`,
+                ),
+                { name: "TimeoutError", statusCode: 504, code: "DEADLINE_TIMEOUT" },
               );
               reject(timedOutErr);
               void reader.cancel("STREAM_TIMEOUT").catch(() => {});

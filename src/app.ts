@@ -241,6 +241,7 @@ function inspectRootJsonObject(
   const firstSlice = new Map<string, [number, number]>();
   const duplicateValues = new Map<string, unknown[]>();
   const objectFieldSpans: Record<string, number> = Object.create(null);
+  const perKeyRawChars = new Map<string, number>();
   let rootPropCount = 0;
   let protoPayloadChars = 0;
   let structuralWsChars = 0;
@@ -365,10 +366,13 @@ function inspectRootJsonObject(
     }
     if (typeof keyName !== "string") continue;
 
+    const cumulativeKeyRaw = (perKeyRawChars.get(keyName) ?? 0) + valNonWsSpan;
+    perKeyRawChars.set(keyName, cumulativeKeyRaw);
+
     if (firstValChar === 123 || firstValChar === 91) {
       const prevSpan = objectFieldSpans[keyName] ?? 0;
-      if (valNonWsSpan > prevSpan) {
-        objectFieldSpans[keyName] = valNonWsSpan;
+      if (cumulativeKeyRaw > prevSpan) {
+        objectFieldSpans[keyName] = cumulativeKeyRaw;
       }
     }
 
@@ -379,28 +383,28 @@ function inspectRootJsonObject(
     ) {
       protoPayloadChars += keyEnd - keyStart + rawValSpan;
     } else if (keyName === "widgetId") {
-      if (rawValSpan > widgetIdRawChars) {
-        widgetIdRawChars = rawValSpan;
+      if (cumulativeKeyRaw > widgetIdRawChars) {
+        widgetIdRawChars = cumulativeKeyRaw;
       }
     } else if (isAsk && keyName === "message") {
-      if (rawValSpan > messageRawChars) {
-        messageRawChars = rawValSpan;
+      if (cumulativeKeyRaw > messageRawChars) {
+        messageRawChars = cumulativeKeyRaw;
       }
     } else if (isAsk && keyName === "accessToken") {
-      if (rawValSpan > accessTokenRawChars) {
-        accessTokenRawChars = rawValSpan;
+      if (cumulativeKeyRaw > accessTokenRawChars) {
+        accessTokenRawChars = cumulativeKeyRaw;
       }
     } else if ((isView || isAsk) && keyName === "threadId") {
-      if (rawValSpan > threadIdRawChars) {
-        threadIdRawChars = rawValSpan;
+      if (cumulativeKeyRaw > threadIdRawChars) {
+        threadIdRawChars = cumulativeKeyRaw;
       }
       totalKnownAuxRawChars += rawValSpan;
     } else if (
       isAsk &&
       (keyName === "browserInfo" || keyName === "search")
     ) {
-      if (rawValSpan > maxKnownAuxRawChars) {
-        maxKnownAuxRawChars = rawValSpan;
+      if (cumulativeKeyRaw > maxKnownAuxRawChars) {
+        maxKnownAuxRawChars = cumulativeKeyRaw;
       }
       totalKnownAuxRawChars += rawValSpan;
     } else {
@@ -411,6 +415,10 @@ function inspectRootJsonObject(
     if (!prevSlice) {
       firstSlice.set(keyName, [valStart, valEnd]);
     } else {
+      objectFieldSpans[keyName] = Math.max(
+        objectFieldSpans[keyName] ?? 0,
+        cumulativeKeyRaw,
+      );
       let arr = duplicateValues.get(keyName);
       if (!arr) {
         try {
