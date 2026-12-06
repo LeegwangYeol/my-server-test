@@ -430,7 +430,7 @@ export async function appendMessage(
         await processDbQueue(undefined, OPPORTUNISTIC_DB_DRAIN_BATCH).catch((drainErr) => {
           console.warn(
             "[chat-store] opportunistic processDbQueue drain warning:",
-            drainErr?.message || drainErr,
+            redactSecrets(drainErr?.message || drainErr),
           );
         });
       }

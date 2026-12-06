@@ -17,6 +17,28 @@ function isPrivateOrReservedIpv4Octets(a: number, b: number, c = 0): boolean {
   );
 }
 
+function parseCanonicalIpv6Hextets(canonical: string): number[] | null {
+  const halves = canonical.split("::");
+  if (halves.length > 2) return null;
+  const leftParts = halves[0] ? halves[0].split(":") : [];
+  const rightParts = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const parseGroup = (g: string): number => {
+    if (!/^[0-9a-f]{1,4}$/i.test(g)) return -1;
+    return Number.parseInt(g, 16);
+  };
+  const leftNums = leftParts.map(parseGroup);
+  const rightNums = rightParts.map(parseGroup);
+  if (leftNums.some((n) => n < 0) || rightNums.some((n) => n < 0)) return null;
+
+  if (halves.length === 2) {
+    const missing = 8 - (leftNums.length + rightNums.length);
+    if (missing < 1) return null;
+    return [...leftNums, ...new Array<number>(missing).fill(0), ...rightNums];
+  }
+  if (leftNums.length !== 8) return null;
+  return leftNums;
+}
+
 /**
  * Shared SSRF / intranet / wildcard-DNS host filter for untrusted or operator-supplied URLs.
  * Normalizes trailing FQDN dots (`localhost.`) and IPv6 Zone IDs (`%25eth0`), and blocks
@@ -44,6 +66,8 @@ export function isBlockedPrivateOrInternalHost(
     host === "metadata.google.internal" ||
     host === "metadata.goog" ||
     host.endsWith(".metadata.goog") ||
+    host === "metadata.azure.com" ||
+    host.endsWith(".metadata.azure.com") ||
     host === "instance-data" ||
     host === "kubernetes.default" ||
     host.endsWith(".localhost") ||
@@ -122,61 +146,64 @@ export function isBlockedPrivateOrInternalHost(
     } catch {
       return true;
     }
+    const h = parseCanonicalIpv6Hextets(host);
+    if (!h) return true;
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = h;
+    const isEmbeddedIpv4Blocked = (hi: number, lo: number): boolean =>
+      isPrivateOrReservedIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff);
+
+    // Unspecified (::/128), Loopback (::1/128), and single-hextet ::xxxx
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && h6 === 0) {
+      return true;
+    }
+    // Deprecated IPv4-compatible (::/96 -> 0:0:0:0:0:0:w.x.y.z)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+      return isEmbeddedIpv4Blocked(h6, h7);
+    }
+    // IPv4-mapped (::ffff:0:0/96) & SIIT IPv4-translated (::ffff:0:0:0/96)
     if (
-      host === "::" ||
-      host === "::1" ||
-      /^::0*[0-9a-f]{1,4}$/.test(host) ||
-      /^(?:0+:){7}[0-9a-f]{1,4}$/.test(host) ||
-      /^fe[89ab][0-9a-f]:/.test(host) ||
-      /^fe[cdef][0-9a-f]:/.test(host) ||
-      /^ff[0-9a-f]{2}:/.test(host) ||
-      host.startsWith("fc") ||
-      host.startsWith("fd") ||
-      /^0*64:ff9b:/i.test(host) ||
-      host.startsWith("100::") ||
-      host.startsWith("2001::") ||
-      /^2001:0+:/i.test(host) ||
-      /^2001:0*1[0-9a-f]:/i.test(host) ||
-      /^2001:0*2:/i.test(host) ||
-      /^2001:0*2[0-9a-f]:/i.test(host) ||
-      /^2001:0*db8(?::|$)/i.test(host) ||
-      /^3fff:(?::|0*[0-9a-f]{1,3}(?::|$))/i.test(host) ||
-      /^5f00(?::|$)/i.test(host)
+      h0 === 0 &&
+      h1 === 0 &&
+      h2 === 0 &&
+      h3 === 0 &&
+      ((h4 === 0 && h5 === 0xffff) || (h4 === 0xffff && h5 === 0))
+    ) {
+      return isEmbeddedIpv4Blocked(h6, h7);
+    }
+    // NAT64 Well-Known (64:ff9b::/96) & Local-Use (64:ff9b:1::/48)
+    if (h0 === 0x0064 && h1 === 0xff9b) return true;
+    // Discard-Only (100::/64)
+    if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+    // IETF Special-Purpose 2001::/16 Sub-TLA (Teredo 2001:0::/32, Benchmarking 2001:2::/48, ORCHID/v2 2001:10::/28 & 2001:20::/28, Documentation 2001:db8::/32)
+    if (
+      h0 === 0x2001 &&
+      (h1 === 0x0000 ||
+        h1 === 0x0002 ||
+        (h1 >= 0x0010 && h1 <= 0x002f) ||
+        h1 === 0x0db8)
     ) {
       return true;
     }
-    const sixToFour = host.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/);
-    if (sixToFour) {
-      const hi = parseInt(sixToFour[1], 16);
-      const lo = parseInt(sixToFour[2], 16);
-      return isPrivateOrReservedIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff);
+    // 6to4 (2002::/16) — immune to RFC 5952 :: zero-compression (e.g. 2002:7f00::1, 2002:a9fe::1, 2002::1)
+    if (h0 === 0x2002) {
+      return isEmbeddedIpv4Blocked(h1, h2);
     }
-    const mappedDotted = host.match(
-      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?|(?:0+:){5,6})(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/,
-    );
-    if (mappedDotted) {
-      return isPrivateOrReservedIpv4Octets(
-        Number(mappedDotted[1]),
-        Number(mappedDotted[2]),
-        Number(mappedDotted[3]),
-      );
+    // RFC 9637 Documentation (3fff::/20 -> 3fff:0000:: through 3fff:0fff:ffff:...) & RFC 9602 SRv6 (5f00::/16)
+    if ((h0 === 0x3fff && (h1 & 0xf000) === 0x0000) || h0 === 0x5f00) {
+      return true;
     }
-    const mappedHex = host.match(
-      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?|(?:0+:){5,6})([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
-    );
-    if (mappedHex) {
-      const hi = parseInt(mappedHex[1], 16);
-      const lo = parseInt(mappedHex[2], 16);
-      return isPrivateOrReservedIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff);
+    // ULA (fc00::/7), Link-Local (fe80::/10), Site-Local (fec0::/10), Multicast (ff00::/8)
+    if (
+      (h0 & 0xfe00) === 0xfc00 ||
+      (h0 & 0xffc0) === 0xfe80 ||
+      (h0 & 0xffc0) === 0xfec0 ||
+      (h0 & 0xff00) === 0xff00
+    ) {
+      return true;
     }
-    // RFC 5214 ISATAP interface identifier (*:0:5efe:w.x.y.z or *:200:5efe:w.x.y.z)
-    const isatapHex = host.match(
-      /(?:::(?:0?200:)?|:(?:0+|0?200):)5efe:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
-    );
-    if (isatapHex) {
-      const hi = parseInt(isatapHex[1], 16);
-      const lo = parseInt(isatapHex[2], 16);
-      return isPrivateOrReservedIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff);
+    // RFC 5214 ISATAP interface identifier (*:0000:5efe:w.x.y.z or *:0200:5efe:w.x.y.z, immune to 5efe:: zero tail)
+    if ((h4 === 0x0000 || h4 === 0x0200) && h5 === 0x5efe) {
+      return isEmbeddedIpv4Blocked(h6, h7);
     }
   }
 
@@ -304,6 +331,8 @@ export function redactSecrets(raw: unknown, maxChars = 300): string {
     .replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
     .replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
     .replace(/\bsbp_[A-Za-z0-9]{20,}\b/g, "[REDACTED]")
+    .replace(/\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]")
     .replace(
       /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
       "[REDACTED]",

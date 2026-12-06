@@ -255,7 +255,7 @@ export async function sendNaverMail(
           await processMailQueue(OPPORTUNISTIC_MAIL_DRAIN_BATCH).catch((drainErr) => {
             console.warn(
               "[lib/mail/naver] opportunistic processMailQueue drain warning:",
-              drainErr?.message || drainErr,
+              redactSecrets(drainErr?.message || drainErr),
             );
           });
         }

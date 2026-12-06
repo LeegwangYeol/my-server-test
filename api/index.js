@@ -701784,11 +701784,31 @@ var import_net = __toESM(require("net"));
 function isPrivateOrReservedIpv4Octets(a, b, c = 0) {
   return a === 0 || a === 10 || a === 127 || a === 100 && b >= 64 && b <= 127 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 0 && (c === 0 || c === 2) || a === 192 && b === 88 && c === 99 || a === 192 && b === 168 || a === 198 && (b === 18 || b === 19 || b === 51 && c === 100) || a === 203 && b === 0 && c === 113 || a >= 224;
 }
+function parseCanonicalIpv6Hextets(canonical) {
+  const halves = canonical.split("::");
+  if (halves.length > 2) return null;
+  const leftParts = halves[0] ? halves[0].split(":") : [];
+  const rightParts = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const parseGroup = (g) => {
+    if (!/^[0-9a-f]{1,4}$/i.test(g)) return -1;
+    return Number.parseInt(g, 16);
+  };
+  const leftNums = leftParts.map(parseGroup);
+  const rightNums = rightParts.map(parseGroup);
+  if (leftNums.some((n) => n < 0) || rightNums.some((n) => n < 0)) return null;
+  if (halves.length === 2) {
+    const missing = 8 - (leftNums.length + rightNums.length);
+    if (missing < 1) return null;
+    return [...leftNums, ...new Array(missing).fill(0), ...rightNums];
+  }
+  if (leftNums.length !== 8) return null;
+  return leftNums;
+}
 function isBlockedPrivateOrInternalHost(rawHost, options) {
   let host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/%(?:25)?[^/]+$/, "").replace(/\.+$/, "");
   if (!host || host.includes("..")) return true;
   if (!host.includes(".") && !host.includes(":")) return true;
-  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "metadata.goog" || host.endsWith(".metadata.goog") || host === "instance-data" || host === "kubernetes.default" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "local.gd" || host.endsWith(".local.gd") || host === "localhost.direct" || host.endsWith(".localhost.direct") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me") || host === "localho.st" || host.endsWith(".localho.st") || host === "lacolhost.com" || host.endsWith(".lacolhost.com") || host === "rbndr.us" || host.endsWith(".rbndr.us") || host === "1u.ms" || host.endsWith(".1u.ms") || host.endsWith(".onion") || host.endsWith(".alt") || host.endsWith(".invalid") || host.endsWith(".in-addr.arpa") || host.endsWith(".ip6.arpa")) {
+  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal" || host === "metadata.goog" || host.endsWith(".metadata.goog") || host === "metadata.azure.com" || host.endsWith(".metadata.azure.com") || host === "instance-data" || host === "kubernetes.default" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".localdomain") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".corp") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".home.arpa") || host.endsWith(".private") || host.endsWith(".svc") || host.endsWith(".cluster.local") || host.endsWith(".compute.internal") || host.endsWith(".ec2.internal") || host.endsWith(".internal.cloudapp.net") || host === "lvh.me" || host.endsWith(".lvh.me") || host === "localtest.me" || host.endsWith(".localtest.me") || host === "local.gd" || host.endsWith(".local.gd") || host === "localhost.direct" || host.endsWith(".localhost.direct") || host === "vcap.me" || host.endsWith(".vcap.me") || host === "nip.io" || host.endsWith(".nip.io") || host === "sslip.io" || host.endsWith(".sslip.io") || host === "xip.io" || host.endsWith(".xip.io") || host === "traefik.me" || host.endsWith(".traefik.me") || host === "localho.st" || host.endsWith(".localho.st") || host === "lacolhost.com" || host.endsWith(".lacolhost.com") || host === "rbndr.us" || host.endsWith(".rbndr.us") || host === "1u.ms" || host.endsWith(".1u.ms") || host.endsWith(".onion") || host.endsWith(".alt") || host.endsWith(".invalid") || host.endsWith(".in-addr.arpa") || host.endsWith(".ip6.arpa")) {
     return true;
   }
   if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(host)) {
@@ -701810,40 +701830,35 @@ function isBlockedPrivateOrInternalHost(rawHost, options) {
     } catch {
       return true;
     }
-    if (host === "::" || host === "::1" || /^::0*[0-9a-f]{1,4}$/.test(host) || /^(?:0+:){7}[0-9a-f]{1,4}$/.test(host) || /^fe[89ab][0-9a-f]:/.test(host) || /^fe[cdef][0-9a-f]:/.test(host) || /^ff[0-9a-f]{2}:/.test(host) || host.startsWith("fc") || host.startsWith("fd") || /^0*64:ff9b:/i.test(host) || host.startsWith("100::") || host.startsWith("2001::") || /^2001:0+:/i.test(host) || /^2001:0*1[0-9a-f]:/i.test(host) || /^2001:0*2:/i.test(host) || /^2001:0*2[0-9a-f]:/i.test(host) || /^2001:0*db8(?::|$)/i.test(host) || /^3fff:(?::|0*[0-9a-f]{1,3}(?::|$))/i.test(host) || /^5f00(?::|$)/i.test(host)) {
+    const h = parseCanonicalIpv6Hextets(host);
+    if (!h) return true;
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = h;
+    const isEmbeddedIpv4Blocked = (hi, lo) => isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && h6 === 0) {
       return true;
     }
-    const sixToFour = host.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/);
-    if (sixToFour) {
-      const hi = parseInt(sixToFour[1], 16);
-      const lo = parseInt(sixToFour[2], 16);
-      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+      return isEmbeddedIpv4Blocked(h6, h7);
     }
-    const mappedDotted = host.match(
-      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?|(?:0+:){5,6})(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
-    );
-    if (mappedDotted) {
-      return isPrivateOrReservedIpv4Octets(
-        Number(mappedDotted[1]),
-        Number(mappedDotted[2]),
-        Number(mappedDotted[3])
-      );
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && (h4 === 0 && h5 === 65535 || h4 === 65535 && h5 === 0)) {
+      return isEmbeddedIpv4Blocked(h6, h7);
     }
-    const mappedHex = host.match(
-      /^(?:::(?:ffff:(?:0+:)?)?|(?:0+:){4,5}ffff:(?:0+:)?|(?:0+:){5,6})([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
-    );
-    if (mappedHex) {
-      const hi = parseInt(mappedHex[1], 16);
-      const lo = parseInt(mappedHex[2], 16);
-      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
+    if (h0 === 100 && h1 === 65435) return true;
+    if (h0 === 256 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+    if (h0 === 8193 && (h1 === 0 || h1 === 2 || h1 >= 16 && h1 <= 47 || h1 === 3512)) {
+      return true;
     }
-    const isatapHex = host.match(
-      /(?:::(?:0?200:)?|:(?:0+|0?200):)5efe:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
-    );
-    if (isatapHex) {
-      const hi = parseInt(isatapHex[1], 16);
-      const lo = parseInt(isatapHex[2], 16);
-      return isPrivateOrReservedIpv4Octets(hi >> 8 & 255, hi & 255, lo >> 8 & 255);
+    if (h0 === 8194) {
+      return isEmbeddedIpv4Blocked(h1, h2);
+    }
+    if (h0 === 16383 && (h1 & 61440) === 0 || h0 === 24320) {
+      return true;
+    }
+    if ((h0 & 65024) === 64512 || (h0 & 65472) === 65152 || (h0 & 65472) === 65216 || (h0 & 65280) === 65280) {
+      return true;
+    }
+    if ((h4 === 0 || h4 === 512) && h5 === 24318) {
+      return isEmbeddedIpv4Blocked(h6, h7);
     }
   }
   return false;
@@ -701919,7 +701934,7 @@ function sliceWellFormedUtf16(raw, maxUnits) {
 }
 function redactSecrets(raw, maxChars = 300) {
   const str = toWellFormedUtf16(typeof raw === "string" ? raw : String(raw ?? ""));
-  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]{10,}/g, "[REDACTED]").replace(/\bGOCSPX-[A-Za-z0-9_-]{8,}/g, "[REDACTED]").replace(/\b1\/\/[A-Za-z0-9._-]{10,}/g, "[REDACTED]").replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsbp_[A-Za-z0-9]{20,}\b/g, "[REDACTED]").replace(
+  const redacted = str.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bfw_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]{10,}/g, "[REDACTED]").replace(/\bGOCSPX-[A-Za-z0-9_-]{8,}/g, "[REDACTED]").replace(/\b1\/\/[A-Za-z0-9._-]{10,}/g, "[REDACTED]").replace(/\bo\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsb_secret_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bsbp_[A-Za-z0-9]{20,}\b/g, "[REDACTED]").replace(/\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]").replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]").replace(
     /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
     "[REDACTED]"
   ).replace(
@@ -712501,13 +712516,18 @@ var OpenAICompatibleProvider = class {
         err.statusCode = 429;
         err.code = "ALL_KEYS_RATE_LIMITED";
         err.retryAfterSeconds = 5;
-      } else if (status2 === 402 || status2 === 401) {
+      } else if (status2 === 402 || status2 === 401 || status2 === 403 && !/moderation|flagged/i.test(errMsg)) {
         err.status = 503;
         err.statusCode = 503;
         err.code = "ALL_ACCOUNTS_EXHAUSTED";
+      } else if (status2 >= 500 || status2 === 408) {
+        err.status = status2;
+        err.statusCode = status2;
+        err.code = "UPSTREAM_MODEL_OUTAGE";
       } else if (status2 >= 400) {
         err.status = status2;
         err.statusCode = status2;
+        err.code = "UPSTREAM_CLIENT_ERROR";
       }
       return err;
     };
@@ -713258,7 +713278,9 @@ function createDeadlineTimeoutError(message) {
 }
 function createAttemptSignal(timeoutMs, clientSignal) {
   const controller = new AbortController();
+  let timerCleared = false;
   const timeoutId = setTimeout(() => {
+    timerCleared = true;
     controller.abort(new Error("ATTEMPT_TIMEOUT"));
   }, timeoutMs);
   const onClientAbort = () => {
@@ -713266,18 +713288,26 @@ function createAttemptSignal(timeoutMs, clientSignal) {
   };
   if (clientSignal) {
     if (clientSignal.aborted) {
+      clearTimeout(timeoutId);
+      timerCleared = true;
       controller.abort(clientSignal.reason);
     } else {
       clientSignal.addEventListener("abort", onClientAbort, { once: true });
     }
   }
+  const clearTimer = () => {
+    if (!timerCleared) {
+      clearTimeout(timeoutId);
+      timerCleared = true;
+    }
+  };
   const cleanup = () => {
-    clearTimeout(timeoutId);
+    clearTimer();
     if (clientSignal) {
       clientSignal.removeEventListener("abort", onClientAbort);
     }
   };
-  return { signal: controller.signal, cleanup };
+  return { signal: controller.signal, clearTimer, cleanup };
 }
 async function executeWithResilientFailover(keyStore, keyConfigMap, requestFactory, maxAttempts = 3, clientSignal, perAttemptTimeoutMs = 6e3) {
   const attemptedKeyIds = [];
@@ -713334,15 +713364,17 @@ async function executeWithResilientFailover(keyStore, keyConfigMap, requestFacto
       continue;
     }
     attempt++;
-    const { signal: attemptSignal, cleanup: cleanupSignal } = createAttemptSignal(
-      perAttemptTimeoutMs,
-      clientSignal
-    );
+    const {
+      signal: attemptSignal,
+      clearTimer: clearAttemptTimer,
+      cleanup: cleanupSignal
+    } = createAttemptSignal(perAttemptTimeoutMs, clientSignal);
     try {
       const response = await requestFactory(config.apiKey, attemptSignal);
       if (response.ok) {
-        cleanupSignal();
+        clearAttemptTimer();
         if (clientSignal?.aborted) {
+          cleanupSignal();
           void response.body?.cancel().catch(() => {
           });
           if (isDeadlineTimeoutSignal2(clientSignal)) {
@@ -713359,7 +713391,12 @@ async function executeWithResilientFailover(keyStore, keyConfigMap, requestFacto
             "CLIENT_ABORTED"
           );
         }
-        await keyStore.acknowledgeHandshake(keyId, leaseToken);
+        try {
+          await keyStore.acknowledgeHandshake(keyId, leaseToken);
+        } catch (ackErr) {
+          console.warn("[Executor] acknowledgeHandshake degraded non-fatally:", ackErr);
+        }
+        cleanupSignal();
         if (clientSignal?.aborted) {
           void response.body?.cancel().catch(() => {
           });
@@ -714438,7 +714475,10 @@ var RotatingLLMProvider = class {
       try {
         await store.releaseKey(keyId, leaseToken, statusCode, cooldownMs, errorMessage);
       } catch (releaseErr) {
-        console.warn("[RotatingLLMProvider] safeRelease failed:", releaseErr);
+        console.warn(
+          "[RotatingLLMProvider] safeRelease failed:",
+          redactSecrets(releaseErr?.message || releaseErr)
+        );
       }
     }
   }
@@ -714859,7 +714899,10 @@ var UpstashRedisKeyStore = class {
     } catch (err) {
       this.needsL1Reconcile = true;
       this.recordFailure(err);
-      console.warn("[KeyStore:Upstash] Redis syncKeys degraded to in-memory:", err?.message || err);
+      console.warn(
+        "[KeyStore:Upstash] Redis syncKeys degraded to in-memory:",
+        redactSecrets(err?.message || err)
+      );
     }
   }
   /**
@@ -715608,16 +715651,41 @@ return 'OK'`;
             ]
           );
         } else if (st && st.status === "ACTIVE" && ((st.consecutiveFailures || 0) > 0 || (st.consecutive429s || 0) > 0)) {
-          await this.execPipeline([
+          const preHm = await this.execPipeline([
             [
-              "HSET",
+              "HMGET",
               `openrouter:key:${cdKeyId}`,
+              "state",
               "consecutive_failures",
-              String(Math.max(0, Math.floor(st.consecutiveFailures || 0))),
-              "consecutive_429s",
-              String(Math.max(0, Math.floor(st.consecutive429s || 0)))
+              "consecutive_429s"
             ]
           ]);
+          const remArr = preHm?.[0]?.result;
+          const remState = Array.isArray(remArr) && typeof remArr[0] === "string" ? remArr[0] : "";
+          if (remState !== "EXHAUSTED" && remState !== "DISABLED" && remState !== "RATE_LIMITED" && remState !== "TRANSIENT_BACKOFF") {
+            const remFails = Array.isArray(remArr) ? Number(remArr[1] ?? 0) || 0 : 0;
+            const rem429s = Array.isArray(remArr) ? Number(remArr[2] ?? 0) || 0 : 0;
+            const mergedFails = Math.max(
+              0,
+              Math.floor(st.consecutiveFailures || 0),
+              Math.floor(remFails)
+            );
+            const merged429s = Math.max(
+              0,
+              Math.floor(st.consecutive429s || 0),
+              Math.floor(rem429s)
+            );
+            await this.execPipeline([
+              [
+                "HSET",
+                `openrouter:key:${cdKeyId}`,
+                "consecutive_failures",
+                String(mergedFails),
+                "consecutive_429s",
+                String(merged429s)
+              ]
+            ]);
+          }
         }
         this.pendingCooldownReconciliations.delete(cdKeyId);
       }
@@ -715898,7 +715966,7 @@ function parseKeyConfigsFromEnv() {
       } catch (err) {
         console.warn(
           "[factory] Failed to parse JSON in OPENROUTER_API_KEYS, falling back to CSV parsing:",
-          err
+          redactSecrets(err?.message || err)
         );
       }
     }
@@ -716386,7 +716454,7 @@ async function appendMessage(threadId, role, content, options) {
         await processDbQueue(void 0, OPPORTUNISTIC_DB_DRAIN_BATCH).catch((drainErr) => {
           console.warn(
             "[chat-store] opportunistic processDbQueue drain warning:",
-            drainErr?.message || drainErr
+            redactSecrets(drainErr?.message || drainErr)
           );
         });
       }
@@ -717660,12 +717728,20 @@ var v2WidgetEndpoints = async (app) => {
             threadId = "";
           }
         }
+        if (request?.signal?.aborted) {
+          set.status = 499;
+          return { success: false, error: "Client aborted request." };
+        }
         if (!threadId) {
           const allocated = await createThread(widgetId);
           threadId = allocated ?? "";
           if (threadId) {
             createdFreshThread = true;
           }
+        }
+        if (request?.signal?.aborted) {
+          set.status = 499;
+          return { success: false, error: "Client aborted request." };
         }
         let persistedUser = false;
         if (threadId && userMessage) {
@@ -717788,7 +717864,10 @@ var v2WidgetEndpoints = async (app) => {
                   try {
                     await appendMessage(threadId, "assistant", fallback);
                   } catch (e) {
-                    console.error("[v2/ask] persist assistant failed (demo mode):", e);
+                    console.error(
+                      "[v2/ask] persist assistant failed (demo mode):",
+                      redactUpstreamLlmError(e?.message || e)
+                    );
                   }
                 }
                 if (!abortController.signal.aborted) {
@@ -717948,7 +718027,10 @@ var v2WidgetEndpoints = async (app) => {
                   try {
                     await appendMessage(threadId, "assistant", assistantBuffer);
                   } catch (e) {
-                    console.error("[v2/ask] persist assistant failed:", e);
+                    console.error(
+                      "[v2/ask] persist assistant failed:",
+                      redactUpstreamLlmError(e?.message || e)
+                    );
                   }
                 }
                 if (!abortController.signal.aborted) {
@@ -718831,7 +718913,7 @@ async function sendNaverMail(input, options) {
           await processMailQueue(OPPORTUNISTIC_MAIL_DRAIN_BATCH).catch((drainErr) => {
             console.warn(
               "[lib/mail/naver] opportunistic processMailQueue drain warning:",
-              drainErr?.message || drainErr
+              redactSecrets(drainErr?.message || drainErr)
             );
           });
         }
@@ -719417,7 +719499,7 @@ async function sendSms({ phoneNumber, text }, options) {
       await processSmsQueue(5).catch((drainErr) => {
         console.warn(
           "[lib/sms] opportunistic processSmsQueue drain warning:",
-          drainErr?.message || drainErr
+          redactSecrets(drainErr?.message || drainErr)
         );
       });
     }
@@ -720889,6 +720971,80 @@ function inspectRootJsonObject(text, reqPath = "/v2/ask") {
     objectFieldSpans
   };
 }
+function decodeFormKey(rawKey) {
+  try {
+    return decodeURIComponent(rawKey.replace(/\+/g, " "));
+  } catch {
+    return rawKey;
+  }
+}
+function inspectFormUrlencodedBody(text, reqPath) {
+  const isAsk = reqPath === "/v2/ask";
+  const isView = reqPath === "/v2/widget/view";
+  const perKeyRawChars = /* @__PURE__ */ new Map();
+  let protoPayloadChars = 0;
+  let messageRawChars = 0;
+  let widgetIdRawChars = 0;
+  let threadIdRawChars = 0;
+  let accessTokenRawChars = 0;
+  let maxKnownAuxRawChars = 0;
+  let totalKnownAuxRawChars = 0;
+  let unknownRawChars = 0;
+  let start = 0;
+  const len = text.length;
+  while (start <= len) {
+    let ampIdx = text.indexOf("&", start);
+    if (ampIdx === -1) ampIdx = len;
+    if (ampIdx > start) {
+      const seg = text.slice(start, ampIdx);
+      const eqIdx = seg.indexOf("=");
+      const rawK = eqIdx === -1 ? seg : seg.slice(0, eqIdx);
+      const rawVLen = eqIdx === -1 ? 0 : seg.length - eqIdx - 1;
+      const keyName = decodeFormKey(rawK);
+      const cumulativeValRaw = (perKeyRawChars.get(keyName) ?? 0) + rawVLen;
+      perKeyRawChars.set(keyName, cumulativeValRaw);
+      if (keyName === "__proto__" || keyName === "constructor" || keyName === "prototype") {
+        protoPayloadChars += rawK.length + rawVLen;
+      } else if (keyName === "widgetId") {
+        if (cumulativeValRaw > widgetIdRawChars) {
+          widgetIdRawChars = cumulativeValRaw;
+        }
+      } else if (isAsk && keyName === "message") {
+        if (cumulativeValRaw > messageRawChars) {
+          messageRawChars = cumulativeValRaw;
+        }
+      } else if (isAsk && keyName === "accessToken") {
+        if (cumulativeValRaw > accessTokenRawChars) {
+          accessTokenRawChars = cumulativeValRaw;
+        }
+      } else if ((isView || isAsk) && keyName === "threadId") {
+        if (cumulativeValRaw > threadIdRawChars) {
+          threadIdRawChars = cumulativeValRaw;
+        }
+        totalKnownAuxRawChars += rawVLen;
+      } else if (isAsk && (keyName === "browserInfo" || keyName === "search")) {
+        if (cumulativeValRaw > maxKnownAuxRawChars) {
+          maxKnownAuxRawChars = cumulativeValRaw;
+        }
+        totalKnownAuxRawChars += rawVLen;
+      } else {
+        unknownRawChars += rawK.length + rawVLen;
+      }
+    }
+    if (ampIdx === len) break;
+    start = ampIdx + 1;
+  }
+  return {
+    protoPayloadChars,
+    messageRawChars,
+    widgetIdRawChars,
+    threadIdRawChars,
+    accessTokenRawChars,
+    maxKnownAuxRawChars,
+    totalKnownAuxRawChars,
+    unknownRawChars
+  };
+}
 var createApp = async (serverless = false) => {
   const app = new Elysia({
     serve: {
@@ -721433,6 +721589,52 @@ var createApp = async (serverless = false) => {
         }
       }
       if (isPublicWidgetForm) {
+        const {
+          protoPayloadChars,
+          messageRawChars,
+          widgetIdRawChars,
+          threadIdRawChars,
+          accessTokenRawChars,
+          maxKnownAuxRawChars,
+          totalKnownAuxRawChars,
+          unknownRawChars
+        } = inspectFormUrlencodedBody(text, reqFormPath);
+        const protoLimit = reqFormPath === "/v2/ask" ? 4e3 : 2e3;
+        const messageRawLimit = reqFormPath === "/v2/widget/view" ? 2500 : 16e3;
+        const widgetIdRawLimit = reqFormPath === "/v2/widget/view" ? 2500 : 4200;
+        const threadIdRawLimit = 2500;
+        const accessTokenRawLimit = reqFormPath === "/v2/widget/view" ? 2500 : 8e3;
+        const auxRawLimit = reqFormPath === "/v2/widget/view" ? 2500 : 3e3;
+        const totalAuxRawLimit = reqFormPath === "/v2/widget/view" ? 2500 : 6500;
+        const unknownRawLimit = 2100;
+        const decodedLen = (val) => {
+          if (typeof val === "string") return val.length;
+          if (Array.isArray(val)) return (JSON.stringify(val) ?? "").length;
+          return 0;
+        };
+        const widLimit = reqFormPath === "/v2/widget/view" ? 2e3 : 4e3;
+        const widHandlesLimit = decodedLen(safeObj.widgetId) > widLimit;
+        const msgHandlesLimit = reqFormPath === "/v2/ask" && decodedLen(safeObj.message) > 4e3;
+        const tidHandlesLimit = (reqFormPath === "/v2/ask" || reqFormPath === "/v2/widget/view") && decodedLen(safeObj.threadId) > 2e3;
+        const auxHandlesLimit = reqFormPath === "/v2/ask" && (decodedLen(safeObj.browserInfo) > 2e3 || decodedLen(safeObj.search) > 2e3);
+        let decodedUnknownChars = 0;
+        const knownSet = reqFormPath === "/v2/ask" ? /* @__PURE__ */ new Set([
+          "widgetId",
+          "message",
+          "threadId",
+          "browserInfo",
+          "search",
+          "accessToken"
+        ]) : reqFormPath === "/v2/widget/view" ? /* @__PURE__ */ new Set(["widgetId", "threadId"]) : /* @__PURE__ */ new Set(["widgetId"]);
+        for (const fk of Object.keys(safeObj)) {
+          if (!knownSet.has(fk)) {
+            decodedUnknownChars += fk.length + decodedLen(safeObj[fk]);
+          }
+        }
+        const unknownHandlesLimit = decodedUnknownChars > 2e3;
+        if (protoPayloadChars > protoLimit || !widHandlesLimit && widgetIdRawChars > widgetIdRawLimit || !tidHandlesLimit && threadIdRawChars > threadIdRawLimit || accessTokenRawChars > accessTokenRawLimit || !msgHandlesLimit && messageRawChars > messageRawLimit || !auxHandlesLimit && maxKnownAuxRawChars > auxRawLimit || !tidHandlesLimit && !auxHandlesLimit && totalKnownAuxRawChars > totalAuxRawLimit || !unknownHandlesLimit && unknownRawChars > unknownRawLimit) {
+          throw new Error("PAYLOAD_TOO_LARGE");
+        }
         Object.defineProperty(safeObj, IS_FORM_URLENCODED_BODY2, {
           value: true,
           enumerable: false,
@@ -721441,7 +721643,7 @@ var createApp = async (serverless = false) => {
       }
       return safeObj;
     }
-    if (request.body) {
+    if (request.body || mediaType) {
       let reqOtherPath = "/";
       try {
         reqOtherPath = normalizePathname(
@@ -721454,11 +721656,23 @@ var createApp = async (serverless = false) => {
         await drainBoundedBodyStream(request, MAX_REQUEST_BODY_SIZE);
         return {};
       }
+      if (!request.body) {
+        if (reqOtherPath === "/v2/admin/db/migrate") {
+          return mediaType;
+        }
+        return void 0;
+      }
       const isPublicWidgetOther = reqOtherPath === "/v2/ask" || reqOtherPath === "/v2/widget/create-thread" || reqOtherPath === "/v2/widget/view";
       const text = await readBoundedBodyText(
         request,
         isPublicWidgetOther ? 16384 : MAX_REQUEST_BODY_SIZE
       );
+      if (reqOtherPath === "/v2/admin/db/migrate") {
+        if (text.length > 4e3) {
+          throw new Error("PAYLOAD_TOO_LARGE");
+        }
+        return text || mediaType || "non-json";
+      }
       return text;
     }
   }).use(

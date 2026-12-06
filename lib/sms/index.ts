@@ -24,6 +24,7 @@ import {
   smsFallbackQueue,
   type FallbackJob,
 } from "../queue/fallback-queue";
+import { redactSecrets } from "../url-guard";
 
 export type SmsProvider = "pushbullet" | "imessage" | "phone";
 
@@ -108,7 +109,7 @@ export async function sendSms(
       await processSmsQueue(5).catch((drainErr) => {
         console.warn(
           "[lib/sms] opportunistic processSmsQueue drain warning:",
-          drainErr?.message || drainErr,
+          redactSecrets(drainErr?.message || drainErr),
         );
       });
     }

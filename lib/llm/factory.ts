@@ -4,6 +4,7 @@ import type { LLMProvider } from "./types";
 import type { KeyConfig, IKeyStore } from "./key-manager/types";
 import { UpstashRedisKeyStore } from "./key-manager/stores/upstash-redis";
 import { MemoryKeyStore } from "./key-manager/stores/memory";
+import { redactSecrets } from "../url-guard";
 
 /**
  * Ensures HTTP header values conform to WHATWG Fetch ByteString (code points <= 0xFF,
@@ -197,10 +198,10 @@ export function parseKeyConfigsFromEnv(): KeyConfig[] {
             }
           });
         }
-      } catch (err) {
+      } catch (err: any) {
         console.warn(
           "[factory] Failed to parse JSON in OPENROUTER_API_KEYS, falling back to CSV parsing:",
-          err
+          redactSecrets(err?.message || err),
         );
       }
     }

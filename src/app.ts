@@ -452,6 +452,101 @@ function inspectRootJsonObject(
   };
 }
 
+function decodeFormKey(rawKey: string): string {
+  try {
+    return decodeURIComponent(rawKey.replace(/\+/g, " "));
+  } catch {
+    return rawKey;
+  }
+}
+
+function inspectFormUrlencodedBody(
+  text: string,
+  reqPath: string,
+): {
+  protoPayloadChars: number;
+  messageRawChars: number;
+  widgetIdRawChars: number;
+  threadIdRawChars: number;
+  accessTokenRawChars: number;
+  maxKnownAuxRawChars: number;
+  totalKnownAuxRawChars: number;
+  unknownRawChars: number;
+} {
+  const isAsk = reqPath === "/v2/ask";
+  const isView = reqPath === "/v2/widget/view";
+  const perKeyRawChars = new Map<string, number>();
+  let protoPayloadChars = 0;
+  let messageRawChars = 0;
+  let widgetIdRawChars = 0;
+  let threadIdRawChars = 0;
+  let accessTokenRawChars = 0;
+  let maxKnownAuxRawChars = 0;
+  let totalKnownAuxRawChars = 0;
+  let unknownRawChars = 0;
+
+  let start = 0;
+  const len = text.length;
+  while (start <= len) {
+    let ampIdx = text.indexOf("&", start);
+    if (ampIdx === -1) ampIdx = len;
+    if (ampIdx > start) {
+      const seg = text.slice(start, ampIdx);
+      const eqIdx = seg.indexOf("=");
+      const rawK = eqIdx === -1 ? seg : seg.slice(0, eqIdx);
+      const rawVLen = eqIdx === -1 ? 0 : seg.length - eqIdx - 1;
+      const keyName = decodeFormKey(rawK);
+      const cumulativeValRaw = (perKeyRawChars.get(keyName) ?? 0) + rawVLen;
+      perKeyRawChars.set(keyName, cumulativeValRaw);
+
+      if (
+        keyName === "__proto__" ||
+        keyName === "constructor" ||
+        keyName === "prototype"
+      ) {
+        protoPayloadChars += rawK.length + rawVLen;
+      } else if (keyName === "widgetId") {
+        if (cumulativeValRaw > widgetIdRawChars) {
+          widgetIdRawChars = cumulativeValRaw;
+        }
+      } else if (isAsk && keyName === "message") {
+        if (cumulativeValRaw > messageRawChars) {
+          messageRawChars = cumulativeValRaw;
+        }
+      } else if (isAsk && keyName === "accessToken") {
+        if (cumulativeValRaw > accessTokenRawChars) {
+          accessTokenRawChars = cumulativeValRaw;
+        }
+      } else if ((isView || isAsk) && keyName === "threadId") {
+        if (cumulativeValRaw > threadIdRawChars) {
+          threadIdRawChars = cumulativeValRaw;
+        }
+        totalKnownAuxRawChars += rawVLen;
+      } else if (isAsk && (keyName === "browserInfo" || keyName === "search")) {
+        if (cumulativeValRaw > maxKnownAuxRawChars) {
+          maxKnownAuxRawChars = cumulativeValRaw;
+        }
+        totalKnownAuxRawChars += rawVLen;
+      } else {
+        unknownRawChars += rawK.length + rawVLen;
+      }
+    }
+    if (ampIdx === len) break;
+    start = ampIdx + 1;
+  }
+
+  return {
+    protoPayloadChars,
+    messageRawChars,
+    widgetIdRawChars,
+    threadIdRawChars,
+    accessTokenRawChars,
+    maxKnownAuxRawChars,
+    totalKnownAuxRawChars,
+    unknownRawChars,
+  };
+}
+
 export const createApp = async (serverless = false) => {
   const app = new Elysia({
     serve: {
@@ -1135,6 +1230,77 @@ export const createApp = async (serverless = false) => {
           }
         }
         if (isPublicWidgetForm) {
+          const {
+            protoPayloadChars,
+            messageRawChars,
+            widgetIdRawChars,
+            threadIdRawChars,
+            accessTokenRawChars,
+            maxKnownAuxRawChars,
+            totalKnownAuxRawChars,
+            unknownRawChars,
+          } = inspectFormUrlencodedBody(text, reqFormPath);
+          const protoLimit = reqFormPath === "/v2/ask" ? 4000 : 2000;
+          const messageRawLimit = reqFormPath === "/v2/widget/view" ? 2500 : 16_000;
+          const widgetIdRawLimit = reqFormPath === "/v2/widget/view" ? 2500 : 4_200;
+          const threadIdRawLimit = 2_500;
+          const accessTokenRawLimit = reqFormPath === "/v2/widget/view" ? 2500 : 8_000;
+          const auxRawLimit = reqFormPath === "/v2/widget/view" ? 2500 : 3_000;
+          const totalAuxRawLimit = reqFormPath === "/v2/widget/view" ? 2500 : 6_500;
+          const unknownRawLimit = 2_100;
+
+          const decodedLen = (val: string | string[] | undefined): number => {
+            if (typeof val === "string") return val.length;
+            if (Array.isArray(val)) return (JSON.stringify(val) ?? "").length;
+            return 0;
+          };
+          const widLimit = reqFormPath === "/v2/widget/view" ? 2000 : 4000;
+          const widHandlesLimit = decodedLen(safeObj.widgetId) > widLimit;
+          const msgHandlesLimit =
+            reqFormPath === "/v2/ask" && decodedLen(safeObj.message) > 4000;
+          const tidHandlesLimit =
+            (reqFormPath === "/v2/ask" || reqFormPath === "/v2/widget/view") &&
+            decodedLen(safeObj.threadId) > 2000;
+          const auxHandlesLimit =
+            reqFormPath === "/v2/ask" &&
+            (decodedLen(safeObj.browserInfo) > 2000 ||
+              decodedLen(safeObj.search) > 2000);
+          let decodedUnknownChars = 0;
+          const knownSet =
+            reqFormPath === "/v2/ask"
+              ? new Set([
+                  "widgetId",
+                  "message",
+                  "threadId",
+                  "browserInfo",
+                  "search",
+                  "accessToken",
+                ])
+              : reqFormPath === "/v2/widget/view"
+                ? new Set(["widgetId", "threadId"])
+                : new Set(["widgetId"]);
+          for (const fk of Object.keys(safeObj)) {
+            if (!knownSet.has(fk)) {
+              decodedUnknownChars += fk.length + decodedLen(safeObj[fk]);
+            }
+          }
+          const unknownHandlesLimit = decodedUnknownChars > 2000;
+
+          if (
+            protoPayloadChars > protoLimit ||
+            (!widHandlesLimit && widgetIdRawChars > widgetIdRawLimit) ||
+            (!tidHandlesLimit && threadIdRawChars > threadIdRawLimit) ||
+            accessTokenRawChars > accessTokenRawLimit ||
+            (!msgHandlesLimit && messageRawChars > messageRawLimit) ||
+            (!auxHandlesLimit && maxKnownAuxRawChars > auxRawLimit) ||
+            (!tidHandlesLimit &&
+              !auxHandlesLimit &&
+              totalKnownAuxRawChars > totalAuxRawLimit) ||
+            (!unknownHandlesLimit && unknownRawChars > unknownRawLimit)
+          ) {
+            throw new Error("PAYLOAD_TOO_LARGE");
+          }
+
           Object.defineProperty(safeObj, IS_FORM_URLENCODED_BODY, {
             value: true,
             enumerable: false,
@@ -1144,7 +1310,7 @@ export const createApp = async (serverless = false) => {
         return safeObj;
       }
 
-      if (request.body) {
+      if (request.body || mediaType) {
         let reqOtherPath = "/";
         try {
           reqOtherPath = normalizePathname(
@@ -1160,6 +1326,12 @@ export const createApp = async (serverless = false) => {
           await drainBoundedBodyStream(request, MAX_REQUEST_BODY_SIZE);
           return {};
         }
+        if (!request.body) {
+          if (reqOtherPath === "/v2/admin/db/migrate") {
+            return mediaType;
+          }
+          return undefined;
+        }
         const isPublicWidgetOther =
           reqOtherPath === "/v2/ask" ||
           reqOtherPath === "/v2/widget/create-thread" ||
@@ -1168,6 +1340,12 @@ export const createApp = async (serverless = false) => {
           request,
           isPublicWidgetOther ? 16_384 : MAX_REQUEST_BODY_SIZE,
         );
+        if (reqOtherPath === "/v2/admin/db/migrate") {
+          if (text.length > 4000) {
+            throw new Error("PAYLOAD_TOO_LARGE");
+          }
+          return text || mediaType || "non-json";
+        }
         return text;
       }
     })

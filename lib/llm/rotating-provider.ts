@@ -15,6 +15,7 @@ import {
   KeyManagerError,
   type HandshakeResult,
 } from "./key-manager/executor";
+import { redactSecrets } from "../url-guard";
 
 const MAX_SSE_BUFFER_CHARS = 256_000;
 
@@ -584,8 +585,11 @@ export class RotatingLLMProvider implements LLMProvider {
     } catch {
       try {
         await store.releaseKey(keyId, leaseToken, statusCode, cooldownMs, errorMessage);
-      } catch (releaseErr) {
-        console.warn("[RotatingLLMProvider] safeRelease failed:", releaseErr);
+      } catch (releaseErr: any) {
+        console.warn(
+          "[RotatingLLMProvider] safeRelease failed:",
+          redactSecrets(releaseErr?.message || releaseErr),
+        );
       }
     }
   }

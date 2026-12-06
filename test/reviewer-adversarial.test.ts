@@ -7750,4 +7750,218 @@ describe("Adversarial Reviewer Verification Suite", () => {
       else process.env.SUPABASE_SERVICE_KEY = prevSupaKey;
     }
   });
+
+  it("VULN-97: url-guard blocks RFC 5952 zero-compressed 6to4/ISATAP IPv6 & Azure IMDS SSRF, /v2/admin/db/migrate blocks null-body non-JSON Content-Types, OpenAICompatibleProvider classifies in-band SSE 403/413/503 errors, and /v2/ask short-circuits mid-getThread aborts before creating orphan threads", async () => {
+    const { isBlockedPrivateOrInternalHost, isValidWidgetIconUrl } = await import(
+      "../lib/url-guard"
+    );
+    const widgetStoreMod: any = await import("../lib/widget-store");
+
+    // 1. Zero-compressed 6to4 & ISATAP & Azure metadata SSRF vectors blocked
+    for (const blockedUrl of [
+      "http://[2002:7f00::1]/icon.png",
+      "http://[2002:a00::1]/icon.png",
+      "http://[2002:ac10::1]/icon.png",
+      "http://[2002:c0a8::1]/icon.png",
+      "http://[2002:a9fe::1]/icon.png",
+      "http://[2002::1]/icon.png",
+      "http://[2001:470:1:2:0:5efe::]/icon.png",
+      "http://[2001:470:1:2:200:5efe::]/icon.png",
+      "http://[::ffff:0:127.0.0.1]/icon.png",
+      "https://metadata.azure.com/icon.png",
+      "https://imds.metadata.azure.com/icon.png",
+    ]) {
+      expect(isValidWidgetIconUrl(blockedUrl)).toBe(false);
+    }
+    expect(isBlockedPrivateOrInternalHost("metadata.azure.com")).toBe(true);
+    expect(isValidWidgetIconUrl("http://[2607:f8b0:4004:800::200e]/icon.png")).toBe(true);
+    expect(isValidWidgetIconUrl("http://[2002:0808:0808::1]/icon.png")).toBe(true);
+    expect(isValidWidgetIconUrl("http://[2002:0800::1]/icon.png")).toBe(true);
+
+    const origFetch = globalThis.fetch;
+    const prevAdmin = process.env.ADMIN_TOKEN;
+    const prevSupaUrl = process.env.SUPABASE_URL;
+    const prevSupaKey = process.env.SUPABASE_SERVICE_KEY;
+    const prevProvider = process.env.LLM_PROVIDER;
+    const prevLlmKey = process.env.LLM_API_KEY;
+    const prevOrKeys = process.env.OPENROUTER_API_KEYS;
+
+    try {
+      process.env.ADMIN_TOKEN = "v97-admin-secret";
+      process.env.SUPABASE_URL = "https://mock-supa-v97.supabase.co";
+      process.env.SUPABASE_SERVICE_KEY = "sb_secret_v97TopSecretServiceKey123456";
+      process.env.LLM_PROVIDER = "gemini";
+      process.env.LLM_API_KEY = "AIzaSyDummyKeyForV97Test1234567890";
+      delete process.env.OPENROUTER_API_KEYS;
+      widgetStoreMod.invalidateWidgetCache?.();
+
+      let rpcExecCalls = 0;
+      let threadInserts = 0;
+      let msgInserts = 0;
+      let askAbortCtrl: AbortController | null = null;
+      let sseErrOverride: any = null;
+
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(String(input), init);
+        const url = new URL(req.url);
+        if (url.hostname === "mock-supa-v97.supabase.co") {
+          if (url.pathname.includes("/rpc/admin_exec_sql")) {
+            rpcExecCalls++;
+            return Response.json({});
+          }
+          if (url.pathname.endsWith("/_migration_history")) {
+            return Response.json([]);
+          }
+          if (url.pathname.endsWith("/widget")) {
+            return Response.json({
+              id: "registered-valid-widget",
+              name: "V97 Bot",
+              theme: "noir",
+              description: "desc",
+              welcome_message: "hi",
+              system_prompt: null,
+              suggested_questions: [],
+              icon_url: null,
+              chat_bubble_size: null,
+              is_deleted: false,
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            });
+          }
+          if (url.pathname.endsWith("/chat_thread")) {
+            if (req.method === "GET") {
+              // Simulate client disconnecting while getThread() resolves
+              askAbortCtrl?.abort();
+              return Response.json(null);
+            }
+            if (req.method === "POST") {
+              threadInserts++;
+              return Response.json({ id: "v97-orphan-thread" });
+            }
+          }
+          if (url.pathname.endsWith("/chat_message") && req.method === "POST") {
+            msgInserts++;
+            return Response.json({});
+          }
+        }
+        if (url.pathname.endsWith("/chat/completions") && sseErrOverride) {
+          const enc = new TextEncoder();
+          const stream = new ReadableStream({
+            start(ctrl) {
+              ctrl.enqueue(enc.encode(`data: ${JSON.stringify(sseErrOverride)}\n\n`));
+              ctrl.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      const app = await createApp(true);
+
+      // 2. /v2/admin/db/migrate blocks null-body non-JSON Content-Type headers from running live SQL DDL
+      for (const ct of ["application/xml", "text/html", "application/octet-stream"]) {
+        const res = await app.handle(
+          new Request("http://localhost/v2/admin/db/migrate", {
+            method: "POST",
+            headers: {
+              "content-type": ct,
+              "x-admin-token": "v97-admin-secret",
+            },
+          }),
+        );
+        expect(res.status).toBe(400);
+      }
+      expect(rpcExecCalls).toBe(0);
+
+      // 3. OpenAICompatibleProvider in-band SSE error classification parity on /v2/admin/llm/generate
+      sseErrOverride = { error: { code: 403, message: "Key limit exceeded" } };
+      const r403Key = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "v97-admin-secret",
+          },
+          body: JSON.stringify({ prompt: "ping" }),
+        }),
+      );
+      expect(r403Key.status).toBe(503);
+      expect(((await r403Key.json()) as any).code).toBe("ALL_ACCOUNTS_EXHAUSTED");
+
+      sseErrOverride = { error: { code: 413, message: "Context length exceeded" } };
+      const r413 = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "v97-admin-secret",
+          },
+          body: JSON.stringify({ prompt: "ping" }),
+        }),
+      );
+      expect(r413.status).toBe(413);
+      expect(((await r413.json()) as any).code).toBe("UPSTREAM_CLIENT_ERROR");
+
+      sseErrOverride = { error: { code: 503, message: "Model overloaded" } };
+      const r503 = await app.handle(
+        new Request("http://localhost/v2/admin/llm/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-admin-token": "v97-admin-secret",
+          },
+          body: JSON.stringify({ prompt: "ping" }),
+        }),
+      );
+      expect(r503.status).toBe(503);
+      expect(((await r503.json()) as any).code).toBe("UPSTREAM_MODEL_OUTAGE");
+
+      // 4. /v2/ask short-circuits with HTTP 499 on mid-getThread disconnect before creating orphan DB rows
+      askAbortCtrl = new AbortController();
+      let signalReadCount = 0;
+      const askReq = new Request("http://localhost/v2/ask", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          widgetId: "registered-valid-widget",
+          threadId: "stale-thread-id",
+          message: "hello",
+        }),
+      });
+      Object.defineProperty(askReq, "signal", {
+        configurable: true,
+        get() {
+          signalReadCount++;
+          // Read 1 is pre-getThread guard (not yet aborted); Read 2 is post-getThread guard (client disconnected during getThread)
+          if (signalReadCount >= 2 && !askAbortCtrl!.signal.aborted) {
+            askAbortCtrl!.abort();
+          }
+          return askAbortCtrl!.signal;
+        },
+      });
+      const askAbortRes = await app.handle(askReq);
+      expect(askAbortRes.status).toBe(499);
+      expect(threadInserts).toBe(0);
+      expect(msgInserts).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+      widgetStoreMod.invalidateWidgetCache?.();
+      if (prevAdmin === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdmin;
+      if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSupaUrl;
+      if (prevSupaKey === undefined) delete process.env.SUPABASE_SERVICE_KEY;
+      else process.env.SUPABASE_SERVICE_KEY = prevSupaKey;
+      if (prevProvider === undefined) delete process.env.LLM_PROVIDER;
+      else process.env.LLM_PROVIDER = prevProvider;
+      if (prevLlmKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = prevLlmKey;
+      if (prevOrKeys === undefined) delete process.env.OPENROUTER_API_KEYS;
+      else process.env.OPENROUTER_API_KEYS = prevOrKeys;
+    }
+  });
 });

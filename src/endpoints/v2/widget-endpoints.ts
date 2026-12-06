@@ -773,12 +773,20 @@ export const v2WidgetEndpoints = async (app: any) => {
             threadId = "";
           }
         }
+        if (request?.signal?.aborted) {
+          set.status = 499;
+          return { success: false, error: "Client aborted request." };
+        }
         if (!threadId) {
           const allocated = await createThread(widgetId);
           threadId = allocated ?? "";
           if (threadId) {
             createdFreshThread = true;
           }
+        }
+        if (request?.signal?.aborted) {
+          set.status = 499;
+          return { success: false, error: "Client aborted request." };
         }
 
         // Persist the incoming user message and capture history up to this
@@ -945,8 +953,11 @@ export const v2WidgetEndpoints = async (app: any) => {
                 if (threadId && fallback.trim()) {
                   try {
                     await appendMessage(threadId, "assistant", fallback);
-                  } catch (e) {
-                    console.error("[v2/ask] persist assistant failed (demo mode):", e);
+                  } catch (e: any) {
+                    console.error(
+                      "[v2/ask] persist assistant failed (demo mode):",
+                      redactUpstreamLlmError(e?.message || e),
+                    );
                   }
                 }
                 if (!abortController.signal.aborted) {
@@ -1171,8 +1182,11 @@ export const v2WidgetEndpoints = async (app: any) => {
                 if (threadId && assistantBuffer.trim()) {
                   try {
                     await appendMessage(threadId, "assistant", assistantBuffer);
-                  } catch (e) {
-                    console.error("[v2/ask] persist assistant failed:", e);
+                  } catch (e: any) {
+                    console.error(
+                      "[v2/ask] persist assistant failed:",
+                      redactUpstreamLlmError(e?.message || e),
+                    );
                   }
                 }
                 if (!abortController.signal.aborted) {

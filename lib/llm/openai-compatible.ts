@@ -205,13 +205,22 @@ export class OpenAICompatibleProvider implements LLMProvider {
         err.statusCode = 429;
         err.code = "ALL_KEYS_RATE_LIMITED";
         err.retryAfterSeconds = 5;
-      } else if (status === 402 || status === 401) {
+      } else if (
+        status === 402 ||
+        status === 401 ||
+        (status === 403 && !/moderation|flagged/i.test(errMsg))
+      ) {
         err.status = 503;
         err.statusCode = 503;
         err.code = "ALL_ACCOUNTS_EXHAUSTED";
+      } else if (status >= 500 || status === 408) {
+        err.status = status;
+        err.statusCode = status;
+        err.code = "UPSTREAM_MODEL_OUTAGE";
       } else if (status >= 400) {
         err.status = status;
         err.statusCode = status;
+        err.code = "UPSTREAM_CLIENT_ERROR";
       }
       return err;
     };
