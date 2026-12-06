@@ -17,7 +17,7 @@ import {
   ACKNOWLEDGE_HANDSHAKE_LUA,
   RELEASE_KEY_LUA,
 } from '../lua/scripts';
-import { sliceWellFormedUtf16 } from '../../../url-guard';
+import { redactSecrets, sliceWellFormedUtf16 } from '../../../url-guard';
 
 export interface UpstashRedisOptions {
   timeoutMs?: number;
@@ -158,7 +158,10 @@ export class UpstashRedisKeyStore implements IKeyStore {
     } catch (err: any) {
       this.needsL1Reconcile = true;
       this.recordFailure(err);
-      console.warn('[KeyStore:Upstash] Redis syncKeys degraded to in-memory:', err?.message || err);
+      console.warn(
+        '[KeyStore:Upstash] Redis syncKeys degraded to in-memory:',
+        redactSecrets(err?.message || err),
+      );
     }
   }
 
@@ -1098,16 +1101,47 @@ return 'OK'`;
           st.status === 'ACTIVE' &&
           ((st.consecutiveFailures || 0) > 0 || (st.consecutive429s || 0) > 0)
         ) {
-          await this.execPipeline([
+          const preHm = await this.execPipeline([
             [
-              'HSET',
+              'HMGET',
               `openrouter:key:${cdKeyId}`,
+              'state',
               'consecutive_failures',
-              String(Math.max(0, Math.floor(st.consecutiveFailures || 0))),
               'consecutive_429s',
-              String(Math.max(0, Math.floor(st.consecutive429s || 0))),
             ],
           ]);
+          const remArr = preHm?.[0]?.result;
+          const remState =
+            Array.isArray(remArr) && typeof remArr[0] === 'string' ? remArr[0] : '';
+          if (
+            remState !== 'EXHAUSTED' &&
+            remState !== 'DISABLED' &&
+            remState !== 'RATE_LIMITED' &&
+            remState !== 'TRANSIENT_BACKOFF'
+          ) {
+            const remFails = Array.isArray(remArr) ? Number(remArr[1] ?? 0) || 0 : 0;
+            const rem429s = Array.isArray(remArr) ? Number(remArr[2] ?? 0) || 0 : 0;
+            const mergedFails = Math.max(
+              0,
+              Math.floor(st.consecutiveFailures || 0),
+              Math.floor(remFails)
+            );
+            const merged429s = Math.max(
+              0,
+              Math.floor(st.consecutive429s || 0),
+              Math.floor(rem429s)
+            );
+            await this.execPipeline([
+              [
+                'HSET',
+                `openrouter:key:${cdKeyId}`,
+                'consecutive_failures',
+                String(mergedFails),
+                'consecutive_429s',
+                String(merged429s),
+              ],
+            ]);
+          }
         }
         this.pendingCooldownReconciliations.delete(cdKeyId);
       }

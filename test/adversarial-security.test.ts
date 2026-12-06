@@ -2924,6 +2924,157 @@ describe("Adversarial Security Test Suite (Requirement R2)", () => {
         );
         expect(dupRes.status).toBe(413);
       });
+
+      test("2026-12-07 Hardening: blocks x-www-form-urlencoded %XX wire-amplification bombs (413), isolates non-fatal acknowledgeHandshake errors without leaking HTTP 200 streams, preserves Redis DISABLED/EXHAUSTED/monotonic counters in flushPendingExhaustionsToRedis, and redacts GitHub PATs", async () => {
+        const { executeWithResilientFailover } = await import("../lib/llm/key-manager/executor");
+        const { MemoryKeyStore } = await import("../lib/llm/key-manager/stores/memory");
+        const { UpstashRedisKeyStore } = await import("../lib/llm/key-manager/stores/upstash-redis");
+        const { redactSecrets } = await import("../lib/url-guard");
+
+        // 1. x-www-form-urlencoded 9x UTF-8 percent-encoding (%EA%B0%80 -> '가') wire-amplification blocked with HTTP 413
+        const pctAmp1700 = "%EA%B0%80".repeat(1700); // 15,300 wire chars -> 1,700 decoded chars (<= 2,000)
+        for (const formBody of [
+          `widgetId=${VALID_WIDGET_ID}&message=hi&browserInfo=${pctAmp1700}`,
+          `widgetId=${VALID_WIDGET_ID}&message=hi&threadId=${pctAmp1700}`,
+          `widgetId=${VALID_WIDGET_ID}&message=hi&accessToken=${pctAmp1700}`,
+          `widgetId=${VALID_WIDGET_ID}&message=hi&junk=${pctAmp1700}`,
+          `widgetId=${VALID_WIDGET_ID}&message=hi&__proto__=${pctAmp1700}`,
+          `widgetId=${pctAmp1700}&message=hi`,
+          `widgetId=${VALID_WIDGET_ID}&message=hi&browserInfo=${"%EA%B0%80".repeat(380)}&browserInfo=${"%EA%B0%80".repeat(380)}`,
+        ]) {
+          const resAskForm = await app.handle(
+            new Request("http://localhost/v2/ask", {
+              method: "POST",
+              headers: { "content-type": "application/x-www-form-urlencoded" },
+              body: formBody,
+            }),
+          );
+          expect(resAskForm.status).toBe(413);
+        }
+
+        const pctAmp420 = "%EA%B0%80".repeat(420); // 3,780 wire chars (> 2,100) -> 420 decoded chars (<= 2,000)
+        for (const ctFormBody of [
+          `widgetId=${VALID_WIDGET_ID}&junk=${pctAmp420}`,
+          `widgetId=${VALID_WIDGET_ID}&__proto__=${pctAmp420}`,
+        ]) {
+          const resCtForm = await app.handle(
+            new Request("http://localhost/v2/widget/create-thread", {
+              method: "POST",
+              headers: { "content-type": "application/x-www-form-urlencoded" },
+              body: ctFormBody,
+            }),
+          );
+          expect(resCtForm.status).toBe(413);
+        }
+
+        // 2. executeWithResilientFailover does not leak established HTTP 200 stream or double-bill on non-fatal acknowledgeHandshake throw
+        const memAck = new MemoryKeyStore();
+        const cfgMap = new Map([
+          ["k-primary", { id: "k-primary", apiKey: "sk-1", tier: 0, weight: 10, maxConcurrency: 5 }],
+          ["k-backup", { id: "k-backup", apiKey: "sk-2", tier: 1, weight: 10, maxConcurrency: 5 }],
+        ]);
+        await memAck.syncKeys(Array.from(cfgMap.values()));
+        let upstreamDispatches = 0;
+        const faultyAckStore = new Proxy(memAck, {
+          get(target, prop, receiver) {
+            if (prop === "acknowledgeHandshake") {
+              return async () => {
+                throw new Error("Simulated transient telemetry error");
+              };
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+        const hs = await executeWithResilientFailover(
+          faultyAckStore,
+          cfgMap,
+          async () => {
+            upstreamDispatches++;
+            return new Response("data: [DONE]\n\n", { status: 200 });
+          },
+          3,
+        );
+        expect(upstreamDispatches).toBe(1);
+        expect(hs.keyId).toBe("k-primary");
+        await memAck.releaseKey(hs.keyId, hs.leaseToken, 200, 0);
+        expect(await memAck.getActiveLeaseCount("k-primary")).toBe(0);
+
+        // 3. flushPendingExhaustionsToRedis preserves DISABLED / EXHAUSTED states and merges higher remote consecutive counters on ACTIVE cooldown sync
+        const origFetch = globalThis.fetch;
+        try {
+          let down = false;
+          const remoteHashes = new Map<string, Record<string, string>>([
+            ["openrouter:key:k-disabled-cd", { state: "DISABLED", consecutive_failures: "0", consecutive_429s: "0" }],
+            ["openrouter:key:k-mono-cd", { state: "ACTIVE", consecutive_failures: "5", consecutive_429s: "6" }],
+          ]);
+          globalThis.fetch = (async (input: any, init?: RequestInit) => {
+            const u = typeof input === "string" ? input : input.url;
+            if (!u.startsWith("https://mock-upstash-20261207.local")) {
+              return origFetch(input, init);
+            }
+            if (down) return new Response("Unavailable", { status: 503 });
+            if (u.endsWith("/pipeline")) {
+              const cmds = JSON.parse(String(init?.body ?? "[]")) as any[][];
+              const results = cmds.map((cmd) => {
+                const op = String(cmd[0] ?? "").toUpperCase();
+                if (op === "HMGET") {
+                  const rec = remoteHashes.get(String(cmd[1])) || {};
+                  return { result: cmd.slice(2).map((f: string) => rec[f] ?? null) };
+                }
+                if (op === "HSET") {
+                  const hk = String(cmd[1]);
+                  const rec = remoteHashes.get(hk) || {};
+                  for (let idx = 2; idx + 1 < cmd.length; idx += 2) {
+                    rec[String(cmd[idx])] = String(cmd[idx + 1]);
+                  }
+                  remoteHashes.set(hk, rec);
+                }
+                return { result: "OK" };
+              });
+              return Response.json(results);
+            }
+            if (u.endsWith("/eval")) {
+              return Response.json({ result: ["k-mono-cd", "k-mono-cd:1:n"] });
+            }
+            return Response.json({ result: "OK" });
+          }) as any;
+
+          const mem = new MemoryKeyStore();
+          const upstash = new UpstashRedisKeyStore(
+            "https://mock-upstash-20261207.local",
+            "tok",
+            { timeoutMs: 50, breakerDurationMs: 40, memoryFallback: mem },
+          );
+          await upstash.syncKeys([
+            { id: "k-disabled-cd", apiKey: "sk-d", tier: 0, weight: 10, maxConcurrency: 5 },
+            { id: "k-mono-cd", apiKey: "sk-m", tier: 0, weight: 10, maxConcurrency: 5 },
+          ]);
+
+          down = true;
+          const rA = await upstash.reserveKey();
+          await upstash.releaseKey("k-disabled-cd", rA?.leaseToken ?? "l-a", 503, 2000, " single 503");
+          await upstash.releaseKey("k-mono-cd", "l-m", 503, 2000, "single 503");
+
+          await new Promise((r) => setTimeout(r, 50));
+          down = false;
+          await upstash.reserveKey();
+
+          expect(remoteHashes.get("openrouter:key:k-disabled-cd")?.state).toBe("DISABLED");
+          expect(remoteHashes.get("openrouter:key:k-disabled-cd")?.consecutive_failures).toBe("0");
+          expect(remoteHashes.get("openrouter:key:k-mono-cd")?.consecutive_failures).toBe("5");
+          expect(remoteHashes.get("openrouter:key:k-mono-cd")?.consecutive_429s).toBe("6");
+        } finally {
+          globalThis.fetch = origFetch;
+        }
+
+        // 4. redactSecrets scrubs GitHub classic & fine-grained PATs
+        const scrubbed = redactSecrets(
+          "Upstream leaked ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 and github_pat_11ABCDEFG01234567890_secretXYZ",
+        );
+        expect(scrubbed).not.toContain("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
+        expect(scrubbed).not.toContain("github_pat_11ABCDEFG01234567890_secretXYZ");
+        expect(scrubbed).toContain("[REDACTED]");
+      });
     });
   });
 });

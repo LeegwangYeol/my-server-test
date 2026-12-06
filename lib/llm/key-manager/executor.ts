@@ -188,9 +188,11 @@ function createDeadlineTimeoutError(message: string): KeyManagerError {
 function createAttemptSignal(
   timeoutMs: number,
   clientSignal?: AbortSignal
-): { signal: AbortSignal; cleanup: () => void } {
+): { signal: AbortSignal; clearTimer: () => void; cleanup: () => void } {
   const controller = new AbortController();
+  let timerCleared = false;
   const timeoutId = setTimeout(() => {
+    timerCleared = true;
     controller.abort(new Error('ATTEMPT_TIMEOUT'));
   }, timeoutMs);
 
@@ -200,20 +202,29 @@ function createAttemptSignal(
 
   if (clientSignal) {
     if (clientSignal.aborted) {
+      clearTimeout(timeoutId);
+      timerCleared = true;
       controller.abort(clientSignal.reason);
     } else {
       clientSignal.addEventListener('abort', onClientAbort, { once: true });
     }
   }
 
+  const clearTimer = () => {
+    if (!timerCleared) {
+      clearTimeout(timeoutId);
+      timerCleared = true;
+    }
+  };
+
   const cleanup = () => {
-    clearTimeout(timeoutId);
+    clearTimer();
     if (clientSignal) {
       clientSignal.removeEventListener('abort', onClientAbort);
     }
   };
 
-  return { signal: controller.signal, cleanup };
+  return { signal: controller.signal, clearTimer, cleanup };
 }
 
 /**
@@ -300,18 +311,22 @@ export async function executeWithResilientFailover(
     attempt++;
 
     // Step 3: Enforce strict execution budget per attempt (default 6000ms)
-    const { signal: attemptSignal, cleanup: cleanupSignal } = createAttemptSignal(
-      perAttemptTimeoutMs,
-      clientSignal
-    );
+    const {
+      signal: attemptSignal,
+      clearTimer: clearAttemptTimer,
+      cleanup: cleanupSignal,
+    } = createAttemptSignal(perAttemptTimeoutMs, clientSignal);
 
     try {
       const response = await requestFactory(config.apiKey, attemptSignal);
 
       // --- CASE 1: SUCCESS (200 OK) ---
       if (response.ok) {
-        cleanupSignal();
+        // Stop handshake deadline timer now that HTTP 200 headers arrived, while keeping
+        // clientSignal abort relay active across acknowledgeHandshake()
+        clearAttemptTimer();
         if (clientSignal?.aborted) {
+          cleanupSignal();
           void response.body?.cancel().catch(() => {});
           if (isDeadlineTimeoutSignal(clientSignal)) {
             await keyStore.releaseKey(keyId, leaseToken, 504, 2000, 'Server deadline timed out');
@@ -327,8 +342,15 @@ export async function executeWithResilientFailover(
             'CLIENT_ABORTED'
           );
         }
-        // Phase 1: Immediately graduate WARMUP keys to ACTIVE (<500ms)
-        await keyStore.acknowledgeHandshake(keyId, leaseToken);
+        // Phase 1: Immediately graduate WARMUP keys to ACTIVE (<500ms).
+        // Never allow a store graduation telemetry exception to leak a live HTTP 200 stream
+        // or trigger duplicate billing on a fallback key!
+        try {
+          await keyStore.acknowledgeHandshake(keyId, leaseToken);
+        } catch (ackErr) {
+          console.warn('[Executor] acknowledgeHandshake degraded non-fatally:', ackErr);
+        }
+        cleanupSignal();
         if (clientSignal?.aborted) {
           void response.body?.cancel().catch(() => {});
           if (isDeadlineTimeoutSignal(clientSignal)) {
