@@ -17,7 +17,7 @@
     "sms:usage": "node --env-file=.env test/sms-local/sms-usage.ts",
     "sms:devices": "node --env-file=.env test/sms-local/sms-devices.ts",
     "sms:verify": "node --env-file=.env test/sms-local/sms-verify.ts",
-    "introspection": "npx supabase gen types typescript --schema public --project-id pddzchdkbwhhbtpmagsx > lib/supabase/database.types.ts"
+    "introspection": "npx supabase gen types typescript --schema public --project-id vlupyrwepbwtjohludtu > lib/supabase/database.types.ts"
   },
   "dependencies": {
     "@elysiajs/cors": "^1.1.1",
